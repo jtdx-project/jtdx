@@ -250,6 +250,8 @@ set (wsjtx_CXXSRCS
   FccCompliance.cpp
   PassiveGoal.cpp
   PowerMonitor.cpp
+  BandPlanner.cpp
+  SolarFeed.cpp
   wsprnet.cpp
   WSPRBandHopping.cpp
   JTDXMessageBox.cpp
@@ -1631,6 +1633,7 @@ if (JTDX_BUILD_LOGIC_TESTS)
     FccCompliance.cpp
     PassiveGoal.cpp
     PowerMonitor.cpp
+    BandPlanner.cpp
     StationTracker.cpp
     Radio.cpp
     )

@@ -39,6 +39,14 @@ Novelty is looked up in the logbook directly, so goals work whatever highlight o
 
 The guard does not check power limits (e.g. 200 W PEP on 30 m), and it cannot tell whether the station you answer is itself under local control. Those remain the control operator's responsibility.
 
+### Auto band switching
+Menu next to **Passive mode → Auto band switching** (off by default), with **Bands for auto switching** to pick the candidates (80–10 m preselected; 160 m and 6 m available).
+- **What it weighs**: the sun's elevation at your grid (day, night, greyline, season), solar flux and Kp fetched from NOAA SWPC every 3 hours, and how many stations JTDX actually decoded on each band during recent visits. Fresh decode counts outweigh the model, so a band that is open beyond expectation wins.
+- **When it moves**: checked once a minute after a decode cycle. It stays at least 15 minutes on a band, or leaves after 6 minutes if the band is dead (under 2 decodes per cycle). It switches only when the best band beats the current one by a clear margin, and never while a QSO may be open (TX in the last three cycles).
+- **Compliance**: a band is a candidate only if its FT8/FT4 frequency passes the license and automatic-control checks. 60 m is never chosen in passive mode.
+- **Tuning**: band changes use the normal *ATU tune on band change* path, with the same rules. With passive mode in control on HF outside the 97.221(b) sub-bands, no tune carrier is sent. The KX2 ATU recalls each band's stored match, so tune each candidate band once by hand.
+- Each decision and the reason for it go to ALL.TXT (`Auto band: ...`).
+
 ### Elecraft KX2 / KX3 / K3 and unattended rig handling
 - **ATU button works with every split mode**: the tune request was dropped when split was set to *Fake It*; it is now forwarded.
 - **Correct ATU command per rig**: Elecraft rigs get the documented switch tap directly (KX2 `SWT20;`, KX3 `SWT44;`, K3/K3S `SWT19;`). Hamlib's generic tuner call sends a Kenwood command Elecraft firmware ignores, so it is skipped for these rigs.

@@ -12,6 +12,7 @@
 #include <QRegularExpressionValidator>
 #include <QDesktopServices>
 #include <QNetworkAccessManager>
+#include "SolarFeed.h"
 #include <QNetworkRequest>
 #include <QNetworkReply>
 #include <QUrl>
@@ -969,6 +970,11 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
   // Restore persisted passive-mode cooldowns so a JTDX restart doesn't
   // forget which deadbeat stations we just decided to skip (#14).
   passive_load_cooldowns();
+  m_solarFeed = new SolarFeed {network_manager, this};
+  connect (m_solarFeed, &SolarFeed::updated, this, [this] (BandPlanner::Solar const& sol) {
+    writeToALLTXT(QString("Solar: SFI %1, Kp %2").arg(sol.sfi, 0, 'f', 0).arg(sol.kp, 0, 'f', 1));
+  });
+  m_solarFeed->set_enabled (m_autoBand);
   setup_passive_menus();
   // Never start keying on our own right after launch (crash, reboot, power
   // blip) unless the operator explicitly opted in. Passive mode would
@@ -1269,6 +1275,8 @@ void MainWindow::writeSettings()
   m_settings->setValue("PassiveGoal", PassiveGoal::goal_key(m_passiveGoal));
   m_settings->setValue("LicenseClass", int(m_licenseClass));
   m_settings->setValue("ResumeTxAtStartup", m_resumeTxAtStartup);
+  m_settings->setValue("AutoBandSwitch", m_autoBand);
+  m_settings->setValue("AutoBandList", m_autoBandList);
   m_settings->setValue("AutoFilter",ui->actionAutoFilter->isChecked());
   m_settings->setValue("EnableHoundMode",ui->actionEnable_hound_mode->isChecked());  
   m_settings->setValue("ShowHarmonics",ui->actionShow_messages_decoded_from_harmonics->isChecked());
@@ -1486,6 +1494,9 @@ void MainWindow::readSettings()
     m_licenseClass = FccCompliance::LicenseClass(lc);
   }
   m_resumeTxAtStartup = m_settings->value("ResumeTxAtStartup", false).toBool();
+  m_autoBand = m_settings->value("AutoBandSwitch", false).toBool();
+  m_autoBandList = m_settings->value("AutoBandList",
+      QStringList {"80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m"}).toStringList();
   ui->actionAutoFilter->setChecked(m_settings->value("AutoFilter",false).toBool());
   ui->actionEnable_hound_mode->setChecked(m_settings->value("EnableHoundMode",false).toBool());
 
@@ -3907,6 +3918,7 @@ void MainWindow::switch_passive_band(QString const& band)
     restore_candidates_for_band(band);
   }
   m_currentBand = band;
+  m_bandArrivedMs = m_jtdxtime->currentMSecsSinceEpoch2();
   if (m_passiveMode) update_candidate_panel();
 }
 
@@ -3982,6 +3994,28 @@ void MainWindow::setup_passive_menus()
   }
 
 
+  QAction * autoBand = new QAction(tr("Auto band switching"), this);
+  autoBand->setCheckable(true);
+  autoBand->setChecked(m_autoBand);
+  autoBand->setToolTip(tr("Move to the band most likely to be active, from time of day, solar flux/Kp and what JTDX has been decoding."));
+  connect(autoBand, &QAction::toggled, this, [this](bool on) {
+    m_autoBand = on;
+    m_solarFeed->set_enabled(on);
+    m_lastAutoBandCheckMs = 0;
+    writeToALLTXT(QString("Auto band switching %1").arg(on ? "on" : "off"));
+    update_autoseq_status(on ? tr("Auto band switching on") : tr("Auto band switching off"));
+  });
+  QMenu * bandMenu = new QMenu(tr("Bands for auto switching"), this);
+  for (auto const& b : QStringList {"160m", "80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"}) {
+    QAction * a = bandMenu->addAction(b);
+    a->setCheckable(true);
+    a->setChecked(m_autoBandList.contains(b));
+    connect(a, &QAction::toggled, this, [this, b](bool on) {
+      m_autoBandList.removeAll(b);
+      if (on) m_autoBandList << b;
+    });
+  }
+
   QAction * resume = new QAction(tr("Resume passive TX at startup"), this);
   resume->setCheckable(true);
   resume->setChecked(m_resumeTxAtStartup);
@@ -3993,7 +4027,83 @@ void MainWindow::setup_passive_menus()
   if (idx >= 0 && idx + 1 < acts.size()) anchor = acts.at(idx + 1);
   parent->insertMenu(anchor, goalMenu);
   parent->insertMenu(anchor, licMenu);
+  parent->insertAction(anchor, autoBand);
+  parent->insertMenu(anchor, bandMenu);
   parent->insertAction(anchor, resume);
+}
+
+bool MainWindow::band_combo_entry(QString const& band, int& index, Frequency& f) const
+{
+  auto const& frequencies = m_config.frequencies ();
+  for (int i = 0; i < ui->bandComboBox->count (); ++i) {
+    auto src = frequencies->mapToSource (frequencies->index (i, FrequencyList_v2::frequency_column));
+    if (!src.isValid ()) continue;
+    Frequency fr = frequencies->frequency_list ()[src.row ()].frequency_;
+    if (m_config.bands ()->find (fr) == band) { index = i; f = fr; return true; }
+  }
+  return false;
+}
+
+void MainWindow::note_band_cycle(int decodes)
+{
+  if (m_currentBand.isEmpty() || !m_monitoring) return;
+  qint64 now = m_jtdxtime->currentMSecsSinceEpoch2();
+  qint64 tr_ms = qint64(m_TRperiod * 1000.);
+  // Skip cycles that overlap our own TX (no RX audio) and the partial
+  // cycle right after a band change.
+  if (m_transmitting || now - qint64(m_mslastTX) < tr_ms + 3000) return;
+  if (now - m_bandArrivedMs < 2 * tr_ms) return;
+  auto & o = m_bandObserved[m_currentBand];
+  o.avg_decodes = o.cycles == 0 ? decodes : 0.8 * o.avg_decodes + 0.2 * decodes;
+  ++o.cycles;
+  o.last_ms = now;
+}
+
+void MainWindow::auto_band_tick()
+{
+  if (!m_autoBand || !m_rigOk || m_config.rig_name().startsWith("None") || m_currentBand.isEmpty()) return;
+  if (!m_mode.startsWith("FT")) return;
+  qint64 now = m_jtdxtime->currentMSecsSinceEpoch2();
+  if (now - m_lastAutoBandCheckMs < 60000) return;
+  m_lastAutoBandCheckMs = now;
+
+  // Only bands with a frequency for this mode that you may use here.
+  QList<QString> bands;
+  QHash<QString, int> combo;
+  for (auto const& b : m_autoBandList) {
+    int idx = -1; Frequency f = 0;
+    if (!band_combo_entry(b, idx, f)) continue;
+    auto r = FccCompliance::check_transmission(f, 1500, m_modeTx, false, m_passiveMode, false, m_licenseClass);
+    if (!r.allowed) continue;
+    bands << b; combo.insert(b, idx);
+  }
+  if (!bands.contains(m_currentBand)) {
+    // Current band is not in the list: still score it so we know what we leave.
+    bands << m_currentBand;
+  }
+  auto scores = BandPlanner::score_bands(bands, m_config.my_grid(), m_jtdxtime->currentDateTimeUtc2(),
+                                         m_solarFeed->solar(), m_bandObserved);
+  qint64 tr_ms = qint64(m_TRperiod * 1000.);
+  // Mid-QSO we transmit at least every other cycle, so a recent TX means
+  // a contact may still be open (waiting for RR73/73 or a retry).
+  bool busy = m_transmitting || m_tune || now - qint64(m_mslastTX) < 3 * tr_ms;
+  QString why;
+  QString target = BandPlanner::decide_hop(m_currentBand, scores, (now - m_bandArrivedMs) / 60000.,
+                                           busy, m_bandObserved.value(m_currentBand), {}, &why);
+  if (target.isEmpty() || !combo.contains(target)) {
+    if (why != m_autoBandWhy) {
+      m_autoBandWhy = why;
+      writeToALLTXT("Auto band: staying on " + m_currentBand + " (" + why + ")");
+    }
+    return;
+  }
+  m_autoBandWhy.clear();
+  QString msg = tr("Auto band: %1 -> %2 (%3)").arg(m_currentBand, target, why);
+  writeToALLTXT(msg);
+  update_autoseq_status(msg);
+  int idx = combo.value(target);
+  ui->bandComboBox->setCurrentIndex(idx);
+  on_bandComboBox_activated(idx);
 }
 
 void MainWindow::passive_apply_cooldown(QString const& call, int duration_minutes_base)
@@ -5143,6 +5253,8 @@ void MainWindow::readFromStdout()                             //readFromStdout
       int navexdt=qAbs(100.*avexdt.toFloat());
       if(m_mode.startsWith("FT")) {
         ui->decodedTextLabel->setText("UTC     dB   DT "+tr("Freq  ")+" "+tr("Avg=")+avexdt+" "+tr("Lag=")+slag+"/"+QString::number(m_nDecodes));
+        note_band_cycle(m_nDecodes);
+        auto_band_tick();
         if(m_mode=="FT8") {
           if(!m_lostaudio) {
             if(navexdt<76) ui->label_6->setStyleSheet(QString("QLabel{background: %1}").arg(Radio::convert_dark("#fdedc5",m_useDarkStyle)));

@@ -42,6 +42,7 @@
 #include "PassiveGoal.h"
 #include "FccCompliance.h"
 #include "PowerMonitor.h"
+#include "BandPlanner.h"
 #include "JTDXDateTime.h"
 
 
@@ -53,6 +54,7 @@ namespace Ui {
 class QProcessEnvironment;
 class QSettings;
 class QNetworkAccessManager;
+class SolarFeed;
 class QLineEdit;
 class QFont;
 class QHostInfo;
@@ -135,6 +137,9 @@ public slots:
   void engage_tx_lock(QString const& reason);
   QString pending_tx_message() const;
   void setup_passive_menus();
+  bool band_combo_entry(QString const& band, int& index, Frequency& f) const;
+  void note_band_cycle(int decodes);
+  void auto_band_tick();
   void passive_apply_cooldown(QString const& call, int duration_minutes_base);
   void passive_load_cooldowns();
   void passive_save_cooldowns();
@@ -652,6 +657,14 @@ private:
   QProcess * m_webServerProcess;
   // Goal / compliance / unattended-safety state (menu-driven, persisted).
   PassiveGoal::Goal m_passiveGoal = PassiveGoal::Goal::Balanced;
+  // Automatic band switching (menu-driven, persisted).
+  bool m_autoBand = false;
+  QStringList m_autoBandList;
+  SolarFeed * m_solarFeed = nullptr;
+  QHash<QString, BandPlanner::Observed> m_bandObserved;  // per band, this session
+  qint64 m_bandArrivedMs = 0;        // when we arrived on m_currentBand
+  qint64 m_lastAutoBandCheckMs = 0;
+  QString m_autoBandWhy;             // last "staying" reason logged
   FccCompliance::LicenseClass m_licenseClass = FccCompliance::LicenseClass::NotEnforced;
   bool m_resumeTxAtStartup = false;  // re-arm passive TX automatically after launch
   // Non-empty while TX is locked off by a safety event (Halt pressed,

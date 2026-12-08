@@ -11,6 +11,9 @@
 #include "PassiveGoal.h"
 #include "StationTracker.h"
 #include "PowerMonitor.h"
+#include "BandPlanner.h"
+#include <QDateTime>
+#include <cmath>
 
 namespace
 {
@@ -255,6 +258,97 @@ static void test_power_monitor ()
   CHECK (m.baseline_mw ("20m") == 0.);
 }
 
+static void test_band_planner ()
+{
+  using namespace BandPlanner;
+  double lat = 0, lon = 0;
+  CHECK (grid_to_latlon ("FM14bg", lat, lon));
+  CHECK (lat > 34. && lat < 35. && lon > -78. && lon < -77.);
+  CHECK (grid_to_latlon ("JO65", lat, lon));
+  CHECK (std::fabs (lat - 55.5) < 0.01 && std::fabs (lon - 13.) < 0.01);
+  CHECK (!grid_to_latlon ("ZZ99", lat, lon));
+  CHECK (!grid_to_latlon ("FM", lat, lon));
+
+  // FM14 (North Carolina coast): noon local ~17:00 UTC, midnight ~05:00 UTC.
+  grid_to_latlon ("FM14", lat, lon);
+  QDateTime noon (QDate (2026, 12, 8), QTime (17, 0), Qt::UTC);
+  QDateTime night (QDate (2026, 12, 8), QTime (5, 0), Qt::UTC);
+  QDateTime summer_noon (QDate (2026, 6, 21), QTime (17, 0), Qt::UTC);
+  CHECK (sun_elevation_deg (lat, lon, noon) > 25. && sun_elevation_deg (lat, lon, noon) < 40.);
+  CHECK (sun_elevation_deg (lat, lon, summer_noon) > 70.);
+  CHECK (sun_elevation_deg (lat, lon, night) < -40.);
+
+  Solar quiet; quiet.valid = true; quiet.sfi = 120; quiet.kp = 1.7;
+  QList<QString> bands {"80m", "40m", "30m", "20m", "17m", "15m", "10m"};
+  QHash<QString, Observed> none;
+  auto best_of = [] (QList<BandScore> const& l) {
+    BandScore b; for (auto const& s : l) if (s.score > b.score) b = s; return b.band; };
+  auto at_noon = score_bands (bands, "FM14bg", noon, quiet, none);
+  auto at_night = score_bands (bands, "FM14bg", night, quiet, none);
+  QString bn = best_of (at_noon), bm = best_of (at_night);
+  CHECK (bn == "20m" || bn == "17m" || bn == "15m");
+  CHECK (bm == "80m" || bm == "40m");
+
+  // Higher bands need flux.
+  Solar low = quiet; low.sfi = 70;
+  Solar high = quiet; high.sfi = 200;
+  int month = 12;
+  double e = sun_elevation_deg (lat, lon, noon);
+  CHECK (predicted_openness ("10m", e, month, lat, high) > predicted_openness ("10m", e, month, lat, low) + 0.3);
+  // A storm hurts 15 m more than 40 m.
+  Solar storm = quiet; storm.kp = 7;
+  double d15 = predicted_openness ("15m", e, month, lat, quiet) - predicted_openness ("15m", e, month, lat, storm);
+  double d40 = predicted_openness ("40m", e, month, lat, quiet) - predicted_openness ("40m", e, month, lat, storm);
+  CHECK (d15 > d40);
+  CHECK (predicted_openness ("2m", e, month, lat, quiet) == 0.);
+
+  // Observed decodes override the model: a busy 40 m at noon beats a dead 20 m.
+  QHash<QString, Observed> obs;
+  qint64 now = noon.toMSecsSinceEpoch ();
+  Observed o20; o20.avg_decodes = 0.5; o20.cycles = 20; o20.last_ms = now - 60000;
+  Observed o40; o40.avg_decodes = 30; o40.cycles = 20; o40.last_ms = now - 5 * 60000;
+  obs.insert ("20m", o20); obs.insert ("40m", o40);
+  auto mixed = score_bands (bands, "FM14bg", noon, quiet, obs);
+  double s20 = 0, s40 = 0;
+  for (auto const& s : mixed) { if (s.band == "20m") s20 = s.score; if (s.band == "40m") s40 = s.score; }
+  CHECK (s40 > s20);
+  // Stale observations are ignored.
+  Observed stale = o40; stale.last_ms = now - 3 * 3600 * 1000;
+  CHECK (observed_activity (stale, now) < 0.);
+  Observed few = o40; few.cycles = 2;
+  CHECK (observed_activity (few, now) < 0.);
+
+  // Hop decisions.
+  HopPolicy pol;
+  QList<BandScore> sc;
+  BandScore a; a.band = "20m"; a.score = 0.4; sc << a;
+  BandScore b; b.band = "40m"; b.score = 0.8; sc << b;
+  Observed busy_here; busy_here.cycles = 20; busy_here.avg_decodes = 12;
+  Observed dead_here; dead_here.cycles = 20; dead_here.avg_decodes = 0.5;
+  QString why;
+  CHECK (decide_hop ("20m", sc, 30, true, busy_here, pol, &why).isEmpty ());      // QSO in progress
+  CHECK (decide_hop ("20m", sc, 5, false, busy_here, pol, &why).isEmpty ());      // min dwell
+  CHECK (decide_hop ("20m", sc, 7, false, dead_here, pol, &why) == "40m");        // dead band leaves early
+  CHECK (decide_hop ("20m", sc, 3, false, dead_here, pol, &why).isEmpty ());      // ...but not instantly
+  CHECK (decide_hop ("20m", sc, 20, false, busy_here, pol, &why) == "40m");       // clearly better
+  CHECK (decide_hop ("40m", sc, 20, false, busy_here, pol, &why).isEmpty ());     // already best
+  sc[1].score = 0.5;
+  CHECK (decide_hop ("20m", sc, 20, false, busy_here, pol, &why).isEmpty ());     // within margin
+  CHECK (decide_hop ("20m", {}, 20, false, busy_here, pol, &why).isEmpty ());
+
+  // NOAA parsers (formats as served in December 2026, plus the older Kp array form).
+  double sfi = 0, kp = -1;
+  CHECK (parse_f107 (R"([{"time_tag":"2026-12-08T17:00:00","frequency":2800,"flux":121.0},
+                         {"time_tag":"2026-12-07T22:00:00","frequency":2800,"flux":125.0}])", sfi));
+  CHECK (std::fabs (sfi - 121.) < 0.01);
+  CHECK (parse_kp (R"([{"time_tag":"2026-12-08T12:00:00","Kp":1.67},{"time_tag":"2026-12-08T15:00:00","Kp":2.33}])", kp));
+  CHECK (std::fabs (kp - 2.33) < 0.01);
+  CHECK (parse_kp (R"([["time_tag","Kp","a_running","station_count"],["2026-12-08 12:00:00.000","3.00","15","8"]])", kp));
+  CHECK (std::fabs (kp - 3.) < 0.01);
+  CHECK (!parse_f107 ("not json", sfi));
+  CHECK (!parse_kp ("[]", kp));
+}
+
 int main ()
 {
   test_privileges ();
@@ -264,6 +358,7 @@ int main ()
   test_goal_keys ();
   test_station_tracker ();
   test_power_monitor ();
+  test_band_planner ();
   std::printf ("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
