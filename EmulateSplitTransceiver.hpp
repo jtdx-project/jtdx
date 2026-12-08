@@ -39,6 +39,7 @@ public:
   // forward everything else to wrapped Transceiver
   void start (unsigned sequence_number, JTDXDateTime* jtdxtime) noexcept override {wrapped_->start (sequence_number,jtdxtime);}
   void stop () noexcept override {wrapped_->stop ();}
+  void tune_atu () noexcept override {wrapped_->tune_atu ();}
 
 private:
   void handle_update (TransceiverState const&, unsigned seqeunce_number);

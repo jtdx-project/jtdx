@@ -12,6 +12,7 @@
 #include <QRegularExpressionValidator>
 #include <QDesktopServices>
 #include <QNetworkAccessManager>
+#include "SolarFeed.h"
 #include <QNetworkRequest>
 #include <QNetworkReply>
 #include <QUrl>
@@ -21,6 +22,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QMenu>
+#include <QActionGroup>
 #include <QTableWidget>
 #include <QHeaderView>
 #include <QDir>
@@ -548,6 +550,7 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
   connect (m_messageClient, &MessageClient::replay, this, &MainWindow::replayDecodes);
   connect (m_messageClient, &MessageClient::halt_tx, [this] (bool enableTx_only) {
       if (m_config.accept_udp_requests ()) {
+        if (m_passiveMode && !enableTx_only) engage_tx_lock(tr("remote Halt Tx"));
         if (enableTx_only) { if (ui->enableTxButton->isChecked ()) ui->enableTxButton->click(); }
 //		else { ui->stopTxButton->click(); }
 		else { haltTx("UDP request "); }
@@ -967,6 +970,17 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
   // Restore persisted passive-mode cooldowns so a JTDX restart doesn't
   // forget which deadbeat stations we just decided to skip (#14).
   passive_load_cooldowns();
+  m_solarFeed = new SolarFeed {network_manager, this};
+  connect (m_solarFeed, &SolarFeed::updated, this, [this] (BandPlanner::Solar const& sol) {
+    writeToALLTXT(QString("Solar: SFI %1, Kp %2").arg(sol.sfi, 0, 'f', 0).arg(sol.kp, 0, 'f', 1));
+  });
+  m_solarFeed->set_enabled (m_autoBand);
+  setup_passive_menus();
+  // Never start keying on our own right after launch (crash, reboot, power
+  // blip) unless the operator explicitly opted in. Passive mode would
+  // otherwise re-arm Enable TX within a second of startup.
+  if (m_passiveMode && !m_resumeTxAtStartup)
+    m_txLockReason = tr("startup: click Enable TX to start");
 
   // Wavelog uploader: read credentials from existing WaveLogGate config.json
   // so users who already had it set up don't have to re-enter anything.
@@ -1258,6 +1272,11 @@ void MainWindow::writeSettings()
   // a fresh JTDX start respects the last-known state instead of auto-keying.
   m_settings->setValue("PassiveTxUserDisabled", m_passiveTxUserDisabled);
   m_settings->setValue("EnableTxAtExit", m_enableTx);
+  m_settings->setValue("PassiveGoal", PassiveGoal::goal_key(m_passiveGoal));
+  m_settings->setValue("LicenseClass", int(m_licenseClass));
+  m_settings->setValue("ResumeTxAtStartup", m_resumeTxAtStartup);
+  m_settings->setValue("AutoBandSwitch", m_autoBand);
+  m_settings->setValue("AutoBandList", m_autoBandList);
   m_settings->setValue("AutoFilter",ui->actionAutoFilter->isChecked());
   m_settings->setValue("EnableHoundMode",ui->actionEnable_hound_mode->isChecked());  
   m_settings->setValue("ShowHarmonics",ui->actionShow_messages_decoded_from_harmonics->isChecked());
@@ -1468,6 +1487,16 @@ void MainWindow::readSettings()
   // re-enable from overriding their intent).
   m_passiveTxUserDisabled = m_settings->value("PassiveTxUserDisabled", false).toBool();
   m_enableTxAtStartup = m_settings->value("EnableTxAtExit", false).toBool();
+  m_passiveGoal = PassiveGoal::goal_from_key(m_settings->value("PassiveGoal", "balanced").toString());
+  {
+    int lc = m_settings->value("LicenseClass", 0).toInt();
+    if (lc < 0 || lc > int(FccCompliance::LicenseClass::Extra)) lc = 0;
+    m_licenseClass = FccCompliance::LicenseClass(lc);
+  }
+  m_resumeTxAtStartup = m_settings->value("ResumeTxAtStartup", false).toBool();
+  m_autoBand = m_settings->value("AutoBandSwitch", false).toBool();
+  m_autoBandList = m_settings->value("AutoBandList",
+      QStringList {"80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m"}).toStringList();
   ui->actionAutoFilter->setChecked(m_settings->value("AutoFilter",false).toBool());
   ui->actionEnable_hound_mode->setChecked(m_settings->value("EnableHoundMode",false).toBool());
 
@@ -2276,6 +2305,15 @@ void MainWindow::on_enableTxButton_clicked (bool checked)
   if (m_passiveMode && !m_programmaticEnableTx) {
     m_passiveTxUserDisabled = !checked;
   }
+  if (!m_programmaticEnableTx) {
+    if (checked && !m_txLockReason.isEmpty()) {
+      writeToALLTXT("TX lock cleared by operator (was: " + m_txLockReason + ")");
+      m_txLockReason.clear();
+      m_powerMonitor.reset();  // operator may have changed power or fixed the antenna
+      m_complianceWarned.clear();
+      if (!m_enableTxTip.isNull()) ui->enableTxButton->setToolTip(m_enableTxTip);
+    }
+  }
   statusUpdate ();
   if(m_mode.left(4)=="WSPR")  {
     QPalette palette {ui->sbTxPercent->palette ()};
@@ -2534,7 +2572,7 @@ void MainWindow::displayDialFrequency ()
         clearDX (" cleared, triggered by erase both windows option upon band change from transceiver");
       }
       m_qsoHistory.init();
-      m_passiveCooldown.clear();
+      switch_passive_band(band_name);
       if(m_config.write_decoded_debug()) {
         QString text = startup ? "program startup, m_lastBand: " : "QSO history initialized by band change from transceiver, m_lastBand: ";
         writeToALLTXT(text + m_lastBand + ", current band: " + band_name + ", dial_frequency: " + QString::number(dial_frequency) + ", TX VFO frequency: " + 
@@ -3178,8 +3216,32 @@ void MainWindow::on_actionPassiveMode_toggled(bool checked)
   // before restart gets clobbered and the bot re-enables TX without permission.
   if (!m_settingsRestoring) {
     m_passiveTxUserDisabled=false;
+    if (checked) m_txLockReason.clear();  // operator explicitly armed passive mode
   }
   setAutoSeqButtonStyle(m_autoseq);
+  if (checked && !m_settingsRestoring) {
+    // Unattended operation only works if completed QSOs get logged without a
+    // dialog, otherwise the logbook never learns they're worked and the bot
+    // keeps calling the same stations.
+    QStringList warn;
+    if (m_config.my_callsign().isEmpty() || m_config.my_grid().isEmpty()) warn << tr("callsign/grid not set");
+    if (!m_config.autolog()) warn << tr("auto-log is off (Settings > Reporting)");
+    if (m_licenseClass == FccCompliance::LicenseClass::NotEnforced) warn << tr("license class not set");
+    if (!m_rigOk && !m_config.rig_name().startsWith("None")) warn << tr("rig not connected");
+    if (!m_config.do_pwr() && !m_config.rig_name().startsWith("None"))
+      warn << tr("Output power reading off, so low-output protection is inactive (Settings > Radio)");
+    // Passive mode drives the QSO through AutoSeq; turn it on rather than
+    // leaving the operator to discover why nothing answers.
+    if (!m_autoseq) {
+      ui->AutoSeqButton->setChecked(true);
+      on_AutoSeqButton_clicked(true);
+      writeToALLTXT("Passive mode: AutoSeq turned on");
+    }
+    if (!warn.isEmpty()) {
+      update_autoseq_status(tr("Passive: %1").arg(warn.join("; ")));
+      writeToALLTXT("Passive mode warnings: " + warn.join("; "));
+    }
+  }
   if (checked && !m_enableTx && !m_settingsRestoring && !m_passiveTxUserDisabled) {
     // Auto-enable TX when user toggles passive mode ON (not at startup,
     // and not if user previously disabled TX).
@@ -3328,6 +3390,14 @@ void MainWindow::on_atuButton_clicked()
     update_autoseq_status(tr("ATU: skipped (transmitting)"));
     return;
   }
+  {
+    auto r = FccCompliance::check_privileges (m_freqNominal, m_freqNominal + 1, m_licenseClass);
+    if (!r.allowed) {
+      update_autoseq_status(tr("ATU: blocked — %1").arg(r.reason));
+      return;
+    }
+  }
+  m_atuTunedBands.insert (m_config.bands ()->find (m_freqNominal));
   if(m_config.write_decoded_debug())
     writeToALLTXT("ATU: manual tune triggered from button");
   update_autoseq_status(tr("ATU: triggering rig tune cycle"));
@@ -3768,68 +3838,310 @@ void MainWindow::decode()                                       //decode()
 // See StationTracker for the per-station data we feed into this.
 // ---------------------------------------------------------------------------
 
-int MainWindow::passive_score_candidate(QString const& call, int prio,
-                                        int /*distance_km*/, QString const& continent)
+PassiveGoal::Features MainWindow::passive_features(QString const& call, int prio,
+                                                  QString const& grid_in, QString const& continent)
 {
-  int score = prio;  // 1 .. 31 baseline from autoseq priority
-
-  if (call.isEmpty()) return score;
+  PassiveGoal::Features f;
+  f.prio = prio;
   QString base = Radio::base_callsign(call);
+  if (base.length() < 3) return f;
+  f.pinned = m_passiveCandidates.contains(base) && m_passiveCandidates.value(base).manual_pin;
 
-  // Manual pin: massive score so it always wins over auto-picked candidates.
-  if (m_passiveCandidates.contains(base) && m_passiveCandidates[base].manual_pin) {
-    return 10000;
-  }
+  // Novelty straight from the logbook, so goals work no matter which
+  // highlight options are enabled (JTDX's prio only reflects those).
+  // Unknown entities come back as "worked before", never as new.
+  double dial = double(m_freqNominal);
+  QString cn;
+  bool b4 = true, b4bm = true;
+  m_logBook.matchDXCC(call, cn, b4, b4bm, dial, m_mode);
+  f.new_dxcc = !b4; f.new_dxcc_band = b4 && !b4bm;
+  b4 = b4bm = true;
+  m_logBook.matchCQZ(call, cn, b4, b4bm, dial, m_mode);
+  f.new_cqz = !b4;
+  b4 = b4bm = true;
+  m_logBook.matchITUZ(call, cn, b4, b4bm, dial, m_mode);
+  f.new_ituz = !b4;
+  b4 = b4bm = true;
+  m_logBook.matchCall(call, cn, b4, b4bm, dial, m_mode);
+  f.new_call = !b4;
 
   StationTracker::Behavior const& b = m_stationTracker.get(base);
-  qint64 now = m_jtdxtime->currentMSecsSinceEpoch2();
-
-  // Recency bonus — heard in the last 30 sec is the freshest signal we have.
-  if (b.last_heard_ms > 0) {
-    qint64 age_ms = now - b.last_heard_ms;
-    if (age_ms < 30000) score += 20;
-    else if (age_ms < 5 * 60000) score += 10;
-    else if (age_ms < 15 * 60000) score += 3;
-  }
-
-  // Active-operator bonus — if they've been observed completing QSOs recently,
-  // they're operating, not just calling unattended.
-  if (b.times_observed_completing > 0) score += 8;
-
-  // Reply-rate bonus from prior observations: if they've replied to us
-  // before, they're a known-answerer.
-  if (b.times_replied_to_us > 0) score += 12;
-
-  // Signal-strength bonus — strong signal means they likely hear us.
-  int snr = b.avg_snr();
-  if (snr >= -10) score += 8;
-  else if (snr >= -18) score += 3;
-  else if (snr <= -22) score -= 5;
-
-  // PSK-Reporter region check: if heatmap has data and this continent has
-  // heard us recently, bonus. If it has data and this continent has NOT
-  // heard us, penalty (gated to lower priorities so we don't suppress
-  // chasing rare DX).
-  if (m_pskSelfMonitor && !continent.isEmpty()) {
-    auto const& s = m_pskSelfMonitor->last_stats();
-    if (s.spot_count >= 10) {
-      if (m_pskSelfMonitor->continent_known_to_hear(continent)) score += 12;
-      else if (prio <= 4) score -= 25;  // basic priority and they can't hear us
+  QString grid = grid_in.length() >= 4 ? grid_in : b.grid;
+  static QRegularExpression const gridRe("^[A-R]{2}[0-9]{2}");
+  if (grid.length() >= 4 && gridRe.match(grid).hasMatch() && !grid.startsWith("RR73")) {
+    b4 = b4bm = true;
+    m_logBook.matchGrid(grid.left(4), b4, b4bm, dial, m_mode);
+    f.new_grid = !b4; f.new_grid_band = b4 && !b4bm;
+    QString myGrid = m_config.my_grid();
+    if (myGrid.length() >= 4) {
+      int km = m_qsoHistory.distance_km(myGrid, grid);
+      if (km > 0) { f.distance_km = km; m_stationTracker.set_distance(base, km); }
     }
+  } else if (b.distance_km > 0) {
+    f.distance_km = b.distance_km;
   }
 
-  // Busy-with-others penalty — if they're mid-QSO with someone, they
-  // can't answer us right now. Don't burn cycles calling them.
-  if (m_stationTracker.is_busy_now(base, now)) score -= 40;
+  qint64 now = m_jtdxtime->currentMSecsSinceEpoch2();
+  if (b.last_heard_ms > 0) f.age_sec = int((now - b.last_heard_ms) / 1000);
+  f.snr_avg = b.avg_snr();
+  // "Active operator": seen answering other callers, so a human (or at
+  // least a working sequencer) is behind the CQ.
+  f.active_operator = b.times_replying_others > 0;
+  f.replied_to_us = b.times_replied_to_us > 0;
+  f.busy = m_stationTracker.is_busy_now(base, now)
+           && b.currently_in_qso_with != Radio::base_callsign(m_baseCall);
+  f.pileup = m_stationTracker.pileup(base, now);
+  f.unanswered_calls = (b.times_replied_to_us == 0) ? b.times_we_called : 0;
 
-  // Retry-fatigue penalty — if we've called them several times this
-  // session without reply, drop them on the priority list.
-  if (b.times_we_called > 0 && b.times_replied_to_us == 0) {
-    int penalty = qMin(20, b.times_we_called * 4);
-    score -= penalty;
+  if (m_pskSelfMonitor && !continent.isEmpty()
+      && m_pskSelfMonitor->last_stats().spot_count >= 10) {
+    f.region_hears_us = m_pskSelfMonitor->continent_known_to_hear(continent) ? 1 : -1;
+  }
+  return f;
+}
+
+int MainWindow::passive_retry_budget(QString const& call, int prio, QString const& grid)
+{
+  QString cn;
+  m_logBook.getDXCC(call, cn);
+  QString continent = cn.split(',').value(0).trimmed();
+  return PassiveGoal::retry_budget(m_passiveGoal, passive_features(call, prio, grid, continent),
+                                   m_config.nAnswerCQCounter());
+}
+
+void MainWindow::switch_passive_band(QString const& band)
+{
+  if (band.isEmpty() || band == m_currentBand) return;
+  // First band seen this session: keep whatever was loaded from disk.
+  if (!m_currentBand.isEmpty()) {
+    save_candidates_for_band(m_currentBand);
+    restore_candidates_for_band(band);
+  }
+  m_currentBand = band;
+  m_bandArrivedMs = m_jtdxtime->currentMSecsSinceEpoch2();
+  if (m_passiveMode) update_candidate_panel();
+}
+
+void MainWindow::engage_tx_lock(QString const& reason)
+{
+  bool fresh = m_txLockReason.isEmpty();
+  m_txLockReason = reason;
+  if (m_enableTx) enableTx_mode(false);
+  m_bTxTime = false;
+  if (m_enableTxTip.isNull()) m_enableTxTip = ui->enableTxButton->toolTip();
+  ui->enableTxButton->setToolTip(tr("TX locked: %1\nClick to re-arm.").arg(reason));
+  if (fresh) {
+    writeToALLTXT("TX locked: " + reason);
+    update_autoseq_status(tr("TX locked: %1 — click Enable TX to resume").arg(reason));
+  }
+}
+
+QString MainWindow::pending_tx_message() const
+{
+  QString txMsg;
+  switch (m_ntx) {
+    case 1: txMsg = ui->tx1->text(); break;
+    case 2: txMsg = ui->tx2->text(); break;
+    case 3: txMsg = ui->tx3->text(); break;
+    case 4: txMsg = ui->tx4->text(); break;
+    case 5: txMsg = ui->tx5->currentText(); break;
+    case 6: txMsg = ui->tx6->text(); break;
+    case 7: txMsg = ui->genMsg->text(); break;
+    case 8: txMsg = ui->freeTextMsg->currentText(); break;
+    default: break;
+  }
+  txMsg.remove(" ^");
+  return txMsg.trimmed();
+}
+
+void MainWindow::setup_passive_menus()
+{
+  // Built in code (not mainwindow.ui) so the choices stay in one place.
+  QMenu * parent = nullptr;
+  for (QMenu * m : menuBar()->findChildren<QMenu *>()) {
+    if (m->actions().contains(ui->actionPassiveMode)) { parent = m; break; }
+  }
+  if (!parent) parent = menuBar()->addMenu(tr("Passive"));
+
+  QMenu * goalMenu = new QMenu(tr("Passive goal"), this);
+  QActionGroup * goals = new QActionGroup(goalMenu);
+  for (int i = 0; i < PassiveGoal::kGoalCount; ++i) {
+    auto g = PassiveGoal::Goal(i);
+    QAction * a = goalMenu->addAction(PassiveGoal::goal_name(g));
+    a->setCheckable(true);
+    a->setChecked(g == m_passiveGoal);
+    goals->addAction(a);
+    connect(a, &QAction::triggered, this, [this, g]() {
+      m_passiveGoal = g;
+      writeToALLTXT("Passive goal set to " + PassiveGoal::goal_name(g));
+      update_autoseq_status(tr("Passive goal: %1").arg(PassiveGoal::goal_name(g)));
+      if (m_passiveMode) update_candidate_panel();
+    });
   }
 
-  return score;
+  QMenu * licMenu = new QMenu(tr("License class (FCC)"), this);
+  QActionGroup * lics = new QActionGroup(licMenu);
+  for (int i = 0; i <= int(FccCompliance::LicenseClass::Extra); ++i) {
+    auto lc = FccCompliance::LicenseClass(i);
+    QAction * a = licMenu->addAction(i == 0 ? tr("Not enforced") : FccCompliance::license_name(lc));
+    a->setCheckable(true);
+    a->setChecked(lc == m_licenseClass);
+    lics->addAction(a);
+    connect(a, &QAction::triggered, this, [this, lc]() {
+      m_licenseClass = lc;
+      writeToALLTXT("License class set to " + FccCompliance::license_name(lc));
+    });
+  }
+
+
+  QAction * autoBand = new QAction(tr("Auto band switching"), this);
+  autoBand->setCheckable(true);
+  autoBand->setChecked(m_autoBand);
+  autoBand->setToolTip(tr("Move to the band most likely to be active, from time of day, solar flux/Kp and what JTDX has been decoding."));
+  connect(autoBand, &QAction::toggled, this, [this](bool on) {
+    m_autoBand = on;
+    m_solarFeed->set_enabled(on);
+    m_lastAutoBandCheckMs = 0;
+    writeToALLTXT(QString("Auto band switching %1").arg(on ? "on" : "off"));
+    update_autoseq_status(on ? tr("Auto band switching on") : tr("Auto band switching off"));
+  });
+  QMenu * bandMenu = new QMenu(tr("Bands for auto switching"), this);
+  for (auto const& b : QStringList {"160m", "80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"}) {
+    QAction * a = bandMenu->addAction(b);
+    a->setCheckable(true);
+    a->setChecked(m_autoBandList.contains(b));
+    connect(a, &QAction::toggled, this, [this, b](bool on) {
+      m_autoBandList.removeAll(b);
+      if (on) m_autoBandList << b;
+    });
+  }
+
+  QAction * resume = new QAction(tr("Resume passive TX at startup"), this);
+  resume->setCheckable(true);
+  resume->setChecked(m_resumeTxAtStartup);
+  connect(resume, &QAction::toggled, this, [this](bool on) { m_resumeTxAtStartup = on; });
+
+  QAction * anchor = nullptr;
+  QList<QAction *> acts = parent->actions();
+  int idx = acts.indexOf(ui->actionPassiveMode);
+  if (idx >= 0 && idx + 1 < acts.size()) anchor = acts.at(idx + 1);
+  parent->insertMenu(anchor, goalMenu);
+  parent->insertMenu(anchor, licMenu);
+  parent->insertAction(anchor, autoBand);
+  parent->insertMenu(anchor, bandMenu);
+  parent->insertAction(anchor, resume);
+}
+
+bool MainWindow::band_combo_entry(QString const& band, int& index, Frequency& f) const
+{
+  auto const& frequencies = m_config.frequencies ();
+  for (int i = 0; i < ui->bandComboBox->count (); ++i) {
+    auto src = frequencies->mapToSource (frequencies->index (i, FrequencyList_v2::frequency_column));
+    if (!src.isValid ()) continue;
+    Frequency fr = frequencies->frequency_list ()[src.row ()].frequency_;
+    if (m_config.bands ()->find (fr) == band) { index = i; f = fr; return true; }
+  }
+  return false;
+}
+
+void MainWindow::note_band_cycle(int decodes)
+{
+  if (m_currentBand.isEmpty() || !m_monitoring) return;
+  qint64 now = m_jtdxtime->currentMSecsSinceEpoch2();
+  qint64 tr_ms = qint64(m_TRperiod * 1000.);
+  // Skip cycles that overlap our own TX (no RX audio) and the partial
+  // cycle right after a band change.
+  if (m_transmitting || now - qint64(m_mslastTX) < tr_ms + 3000) return;
+  if (now - m_bandArrivedMs < 2 * tr_ms) return;
+  auto & o = m_bandObserved[m_currentBand];
+  o.avg_decodes = o.cycles == 0 ? decodes : 0.8 * o.avg_decodes + 0.2 * decodes;
+  ++o.cycles;
+  o.last_ms = now;
+}
+
+void MainWindow::refresh_audio_output_device()
+{
+  // Qt binds an audio output to a Windows device number when the stream is
+  // created, and JTDX reuses that stream for every transmission. When Windows
+  // renumbers its devices (the default device changed, a headset connected),
+  // TX audio silently goes to another device while the rig is still keyed.
+  // Look the configured device up by name every few seconds and rebuild the
+  // stream if it moved.
+  if (m_tci || m_transmitting || g_iptt == 1) return;
+  qint64 now = QDateTime::currentMSecsSinceEpoch();
+  if (now - m_lastAudioCheckMs < 5000) return;
+  m_lastAudioCheckMs = now;
+  QAudioDeviceInfo configured = m_config.audio_output_device ();
+  if (configured.isNull ()) return;
+  QString name = configured.deviceName ();
+  QAudioDeviceInfo fresh;
+  Q_FOREACH (auto const& d, QAudioDeviceInfo::availableDevices (QAudio::AudioOutput)) {
+    if (d.deviceName () == name) { fresh = d; break; }
+  }
+  if (fresh.isNull ()) {
+    if (!m_audioOutputMissing) {
+      m_audioOutputMissing = true;
+      QString msg = tr("TX audio device \"%1\" is not available").arg(name);
+      writeToALLTXT("Audio: " + msg);
+      if (m_passiveMode) engage_tx_lock(msg);
+      else update_autoseq_status(msg);
+    }
+    return;
+  }
+  m_audioOutputMissing = false;
+  if (m_txAudioDevice.isNull ()) m_txAudioDevice = configured;
+  if (fresh == m_txAudioDevice) return;
+  m_txAudioDevice = fresh;
+  writeToALLTXT("Audio: Windows moved \"" + name + "\"; reopened the TX audio stream on it");
+  Q_EMIT initializeAudioOutputStream (fresh, AudioDevice::Mono == m_config.audio_output_channel () ? 1 : 2,
+                                      m_tx_audio_buffer_frames);
+}
+
+void MainWindow::auto_band_tick()
+{
+  if (!m_autoBand || !m_rigOk || m_config.rig_name().startsWith("None") || m_currentBand.isEmpty()) return;
+  if (!m_mode.startsWith("FT")) return;
+  qint64 now = m_jtdxtime->currentMSecsSinceEpoch2();
+  if (now - m_lastAutoBandCheckMs < 60000) return;
+  m_lastAutoBandCheckMs = now;
+
+  // Only bands with a frequency for this mode that you may use here.
+  QList<QString> bands;
+  QHash<QString, int> combo;
+  for (auto const& b : m_autoBandList) {
+    int idx = -1; Frequency f = 0;
+    if (!band_combo_entry(b, idx, f)) continue;
+    auto r = FccCompliance::check_transmission(f, 1500, m_modeTx, false, m_passiveMode, false, m_licenseClass);
+    if (!r.allowed) continue;
+    bands << b; combo.insert(b, idx);
+  }
+  if (!bands.contains(m_currentBand)) {
+    // Current band is not in the list: still score it so we know what we leave.
+    bands << m_currentBand;
+  }
+  auto scores = BandPlanner::score_bands(bands, m_config.my_grid(), m_jtdxtime->currentDateTimeUtc2(),
+                                         m_solarFeed->solar(), m_bandObserved);
+  qint64 tr_ms = qint64(m_TRperiod * 1000.);
+  // Mid-QSO we transmit at least every other cycle, so a recent TX means
+  // a contact may still be open (waiting for RR73/73 or a retry).
+  bool busy = m_transmitting || m_tune || now - qint64(m_mslastTX) < 3 * tr_ms;
+  QString why;
+  QString target = BandPlanner::decide_hop(m_currentBand, scores, (now - m_bandArrivedMs) / 60000.,
+                                           busy, m_bandObserved.value(m_currentBand), {}, &why);
+  if (target.isEmpty() || !combo.contains(target)) {
+    if (why != m_autoBandWhy) {
+      m_autoBandWhy = why;
+      writeToALLTXT("Auto band: staying on " + m_currentBand + " (" + why + ")");
+    }
+    return;
+  }
+  m_autoBandWhy.clear();
+  QString msg = tr("Auto band: %1 -> %2 (%3)").arg(m_currentBand, target, why);
+  writeToALLTXT(msg);
+  update_autoseq_status(msg);
+  int idx = combo.value(target);
+  ui->bandComboBox->setCurrentIndex(idx);
+  on_bandComboBox_activated(idx);
 }
 
 void MainWindow::passive_apply_cooldown(QString const& call, int duration_minutes_base)
@@ -3864,6 +4176,8 @@ bool MainWindow::passive_should_skip_for_region(QString const& call, int prio,
   // Only skip worked-before basic stations (prio==1). Wanted-call (4),
   // wanted-prefix (3), wanted-country (2), and any new-* category pass through.
   if (prio > 1) return false;
+  // Never drop a station the current goal is hunting on a propagation guess.
+  if (PassiveGoal::is_goal_target(m_passiveGoal, passive_features(call, prio, QString(), continent))) return false;
   if (m_pskSelfMonitor->continent_known_to_hear(continent)) return false;
   if (reason) *reason = QString("region %1 unheard").arg(continent);
   return true;
@@ -3953,6 +4267,7 @@ void MainWindow::note_passive_candidate(QString const& call, int prio, int score
   m_logBook.matchCall(call, cn2, b4, b4bm, double(m_freqNominal), m_mode);
   c.worked_before = b4;
   c.worked_before_band_mode = b4bm;
+  c.wb4_key = m_config.bands()->find(m_freqNominal) + m_mode;
   // Great-circle distance from our grid to their grid (km). Recompute
   // each update so a refined grid (4 → 6 char) tightens the estimate.
   if (!c.grid.isEmpty()) {
@@ -4040,16 +4355,22 @@ void MainWindow::update_candidate_panel()
   // band+mode unless manually pinned (user override). Skipping at render
   // time (rather than active removal) avoids the add/remove flicker that
   // happened when one path tries to add the candidate and another removes it.
+  // The worked-before flag is cached per candidate and only looked up again
+  // when band or mode changed: this runs every second.
+  QString const wb4Key = m_config.bands()->find(m_freqNominal) + m_mode;
   QList<PassiveCandidate> rows;
   rows.reserve(m_passiveCandidates.size());
-  for (auto it = m_passiveCandidates.constBegin(); it != m_passiveCandidates.constEnd(); ++it) {
-    PassiveCandidate const& c = it.value();
-    if (!c.manual_pin) {
+  for (auto it = m_passiveCandidates.begin(); it != m_passiveCandidates.end(); ++it) {
+    PassiveCandidate & c = it.value();
+    if (c.wb4_key != wb4Key) {
       QString cn4;
       bool b4 = false, b4bm = false;
       m_logBook.matchCall(c.call, cn4, b4, b4bm, double(m_freqNominal), m_mode);
-      if (b4bm) continue;
+      c.worked_before = b4;
+      c.worked_before_band_mode = b4bm;
+      c.wb4_key = wb4Key;
     }
+    if (!c.manual_pin && c.worked_before_band_mode) continue;
     rows.append(c);
   }
   // Stable, deterministic sort: any two candidates with equal score must
@@ -4140,6 +4461,12 @@ void MainWindow::update_candidate_panel()
     setCell(6, lastStr, Qt::AlignCenter);
     setCell(7, QString::number(c.score), Qt::AlignCenter);
     setCell(8, status);
+    if (!c.why.isEmpty()) {
+      QString tip = tr("Goal: %1\n%2").arg(PassiveGoal::goal_name(m_passiveGoal), c.why);
+      for (int col = 0; col < 9; col++) {
+        if (auto * cell = ui->candidateTable->item(r, col)) cell->setToolTip(tip);
+      }
+    }
 
     // Color coding: highlight currently-calling green; cooldown grey;
     // worked-priority bonus pink for new DXCC etc. Same palette as
@@ -4308,6 +4635,28 @@ void MainWindow::process_Auto()
     hisCall = m_hisCall;  // now empty
     grid = m_hisGrid;
   }
+  // Passive mode: a station that is already answering us (sent a report or an
+  // R+report) wins over a target that has not answered yet. Without this JTDX
+  // kept calling a silent station while another one waited for our RR73.
+  if (m_passiveMode && !m_houndMode && !hisCall.isEmpty()) {
+    QString tgrid;
+    QsoHistory::Status cur = m_qsoHistory.status(hisCall, tgrid);
+    // Only while we are still calling: nothing but a CQ has come from the target.
+    bool stillCalling = cur == QsoHistory::NONE || cur == QsoHistory::RFIN || cur == QsoHistory::RCQ
+                        || cur == QsoHistory::SCQ || cur == QsoHistory::SCALL || cur == QsoHistory::SREPORT;
+    if (stillCalling) {
+      QString caller = m_qsoHistory.fresh_caller(hisCall);
+      if (!caller.isEmpty() && !m_passiveCooldown.contains(caller)) {
+        writeToALLTXT(QString("Passive mode: %1 is answering us, switching from %2").arg(caller).arg(hisCall));
+        update_autoseq_status(tr("%1 answered, switching from %2").arg(caller).arg(hisCall));
+        if (m_transmitting) haltTx(QString(" answering caller: switching from %1 to %2").arg(hisCall).arg(caller));
+        clearDXfields(QString(" cleared, caller waiting"));
+        ui->dxCallEntry->setText(caller);
+        hisCall = m_hisCall;
+        grid = m_hisGrid;
+      }
+    }
+  }
   if (!hisCall.isEmpty ()) {
     if (m_houndMode) count = -1; //marker for changing status to FIN when status is RRR73
     m_status = m_qsoHistory.autoseq(hisCall,grid,rpt,rx,tx,time,count,prio,mode);
@@ -4319,11 +4668,14 @@ void MainWindow::process_Auto()
       unsigned latest = m_qsoHistory.latest_time();
       unsigned lastHeard = m_qsoHistory.last_heard(hisCall);
       unsigned trPeriod = m_mode == "FT4" ? 8 : (m_mode == "FT8" ? 15 : 60);
-      unsigned staleThreshold = 2 * trPeriod;
+      // Their TX slots are 2*TR apart; allow two missed decodes (QSB, QRM)
+      // before giving up, three for stations the current goal is hunting.
+      bool goalTarget = PassiveGoal::is_goal_target(m_passiveGoal, passive_features(hisCall, prio, grid, QString()));
+      unsigned staleThreshold = (goalTarget ? 6 : 4) * trPeriod;
       // handle day-wrap: times are seconds-of-day 0..86399
       unsigned gap = (latest >= lastHeard) ? (latest - lastHeard) : (latest + 86400 - lastHeard);
       if (lastHeard > 0 && gap > staleThreshold) {
-        m_passiveCooldown.insert(Radio::base_callsign(hisCall), m_jtdxtime->currentMSecsSinceEpoch2() + m_config.cooldownIgnored() * 60000);
+        passive_apply_cooldown(hisCall, m_config.cooldownIgnored());
         update_autoseq_status(tr("%1 gone silent (%2s) → cooldown %3m").arg(hisCall).arg(gap).arg(m_config.cooldownIgnored()));
         if(m_config.write_decoded_debug())
           writeToALLTXT("Passive mode: " + hisCall + " stale (gap=" + QString::number(gap) + "s > " + QString::number(staleThreshold) + "s), cooldown " + QString::number(m_config.cooldownIgnored()) + "min");
@@ -4335,6 +4687,9 @@ void MainWindow::process_Auto()
       }
     }
     if (m_transmitting) count -=1;
+    // Passive mode: the goal decides how many calls this station is worth.
+    int passiveBudget = m_config.nAnswerCQCounter();
+    if (m_passiveMode && !hisCall.isEmpty()) passiveBudget = passive_retry_budget(hisCall, prio, grid);
     if(m_config.write_decoded_debug()) {
       QString StrDirection = "";
       if(m_status == QsoHistory::FIN) StrDirection = " auto sequence is finished;";
@@ -4365,11 +4720,10 @@ void MainWindow::process_Auto()
       grid = m_hisGrid;
       m_status = QsoHistory::NONE;
     } else if ((m_status == QsoHistory::RCQ || m_status == QsoHistory::SCALL || (m_status == QsoHistory::SREPORT && m_skipTx1 && !m_houndMode)) && (m_config.answerCQCount() || m_passiveMode) &&
-        ((prio > 4 && prio < 17) || prio < 2 || m_strictdirCQ || m_passiveMode) && (m_config.nAnswerCQCounter() <= count || m_reply_other)) {
+        ((prio > 4 && prio < 17) || prio < 2 || m_strictdirCQ || m_passiveMode) &&
+        ((m_passiveMode ? passiveBudget : m_config.nAnswerCQCounter()) <= count || m_reply_other)) {
       {
-        // Determine max retries for passive mode
-        int baseMax = m_config.nAnswerCQCounter();
-        int maxRetries = m_passiveMode ? baseMax : baseMax;
+        int maxRetries = m_passiveMode ? passiveBudget : m_config.nAnswerCQCounter();
         int remaining = maxRetries - count;
         if (remaining < 0) remaining = 0;
         // Busy-with-others (#8): if our target is mid-QSO with someone else,
@@ -4562,7 +4916,7 @@ void MainWindow::process_Auto()
     int best_rx = rx, best_tx = tx, best_count = count, best_prio = prio;
     unsigned best_time = time;
     int candidates_examined = 0;
-    int max_candidates = m_passiveMode ? 8 : 1;
+    int max_candidates = m_passiveMode ? 12 : 1;
     for (int iter = 0; iter < max_candidates; iter++) {
       QString try_call;
       QString try_grid, try_rpt = m_rpt, try_mode;
@@ -4609,10 +4963,12 @@ void MainWindow::process_Auto()
           rejected_log << QString("%1:%2").arg(try_call).arg(skip_reason);
           continue;
         }
-        // Score and keep the best
-        int sc = passive_score_candidate(try_call, try_prio, 0, continent);
+        // Score against the current goal and keep the best.
+        PassiveGoal::Features feat = passive_features(try_call, try_prio, try_grid, continent);
+        int sc = PassiveGoal::score(m_passiveGoal, feat);
         // Record for the candidate panel (visualize the ranking).
         note_passive_candidate(try_call, try_prio, sc, continent, cn);
+        m_passiveCandidates[base].why = PassiveGoal::explain(m_passiveGoal, feat).join(", ");
         if (sc > best_score) {
           best_score = sc;
           best_call = try_call;
@@ -4626,13 +4982,9 @@ void MainWindow::process_Auto()
           best_prio = try_prio;
           best_time = try_time;
         }
-        // Continue iterating to compare against other candidates.
+        // Keep iterating: autoseq orders by JTDX priority only, so the
+        // goal's best pick is often not the first one it returns.
         tried_skip.insert(try_call);
-        if (iter == 0 && best_score >= 25) {
-          // Strong primary candidate — don't bother checking marginal
-          // alternates that almost certainly score lower.
-          break;
-        }
       } else {
         // Non-passive: keep first pick verbatim
         best_call = try_call; best_status = s; best_grid = try_grid;
@@ -4718,10 +5070,13 @@ void MainWindow::process_Auto()
       if (!rpt.isEmpty () && rpt == m_rpt) m_rpt = "-60";
       // Update status with what we're about to do
       {
-        int maxRetries = m_config.answerCQCount() ? m_config.nAnswerCQCounter() : 99;
-        if (m_passiveMode) maxRetries += 4;
+        int maxRetries = m_passiveMode ? passive_retry_budget(hisCall, prio, grid)
+                                       : (m_config.answerCQCount() ? m_config.nAnswerCQCounter() : 99);
         int attempt = qMin(count > 0 ? count : 1, maxRetries);
-        update_autoseq_status(tr("Found CQ from %1 → calling [try %2 of %3]").arg(hisCall).arg(attempt).arg(maxRetries));
+        m_currentTryCount = attempt;
+        m_currentMaxRetries = m_passiveMode ? maxRetries : 0;
+        update_autoseq_status(tr("Found CQ from %1 → calling [try %2 of %3, goal: %4]")
+                              .arg(hisCall).arg(attempt).arg(maxRetries).arg(PassiveGoal::goal_name(m_passiveGoal)));
       }
     } else if (m_passiveMode) {
         // Passive mode: never call CQ, halt if already calling CQ
@@ -4782,8 +5137,8 @@ void MainWindow::process_Auto()
       case QsoHistory::RFIN:
       case QsoHistory::RCQ: {
         {
-          int maxRetries = m_config.answerCQCount() ? m_config.nAnswerCQCounter() : 99;
-          if (m_passiveMode) maxRetries += 4;
+          int maxRetries = m_passiveMode ? passive_retry_budget(m_hisCall, prio, m_hisGrid)
+                                         : (m_config.answerCQCount() ? m_config.nAnswerCQCounter() : 99);
           int attempt = qMin(count > 0 ? count : 1, maxRetries);
           update_autoseq_status(tr("Calling %1 [try %2 of %3] → wait for reply").arg(m_hisCall).arg(attempt).arg(maxRetries));
         }
@@ -4958,6 +5313,8 @@ void MainWindow::readFromStdout()                             //readFromStdout
       int navexdt=qAbs(100.*avexdt.toFloat());
       if(m_mode.startsWith("FT")) {
         ui->decodedTextLabel->setText("UTC     dB   DT "+tr("Freq  ")+" "+tr("Avg=")+avexdt+" "+tr("Lag=")+slag+"/"+QString::number(m_nDecodes));
+        note_band_cycle(m_nDecodes);
+        auto_band_tick();
         if(m_mode=="FT8") {
           if(!m_lostaudio) {
             if(navexdt<76) ui->label_6->setStyleSheet(QString("QLabel{background: %1}").arg(Radio::convert_dark("#fdedc5",m_useDarkStyle)));
@@ -5091,7 +5448,6 @@ void MainWindow::readFromStdout()                             //readFromStdout
           int existingScore = m_passiveCandidates.value(Radio::base_callsign(deCall)).score;
           note_passive_candidate(deCall, 0, existingScore, cont, cn);
         }
-        if (!grid.isEmpty()) m_stationTracker.set_distance(deCall, /* distance unknown here */ 0);
         // Edge case #15: a station that's CQing while on our cooldown list
         // is back on the air and active. Remove them so they're eligible.
         if (isCq && m_passiveCooldown.contains(Radio::base_callsign(deCall))) {
@@ -5507,7 +5863,10 @@ void MainWindow::guiUpdate()
     if ((f_from >0 and (onAirFreq > f_from and onAirFreq < f_to) and m_mode.left(4)!="WSPR") || (m_houndTXfreqJumps &&  ui->TxFreqSpinBox->value() < 1000 && ui->txrb1->isChecked())) {
       m_bTxTime=false;
 //      if (m_tune) stop_tuning ();
-      if (m_enableTx) { if(m_passiveMode && m_config.write_decoded_debug()) writeToALLTXT("EnableTx OFF by: WSPR guard band"); enableTx_mode (false); }
+      if (m_enableTx) {
+        if (m_passiveMode) engage_tx_lock(tr("TX frequency in a guard band"));
+        else enableTx_mode (false);
+      }
       if(onAirFreq!=onAirFreq0) {
         onAirFreq0=onAirFreq;
         if (onAirFreq > f_from and onAirFreq < f_to) {
@@ -5532,6 +5891,29 @@ void MainWindow::guiUpdate()
 #else
           JTDXMessageBox::warning_message (this, "", tr ("FT8 F/H Tx Guard"), message1);
 #endif
+        }
+      }
+    }
+
+    // FCC Part 97 guard: license privileges always (when a class is set);
+    // automatic-control rules (97.221) whenever passive mode is driving TX.
+    if (m_bTxTime || m_tune) {
+      QString pending = pending_tx_message();
+      bool isCq = pending.startsWith("CQ ") || pending == "CQ";
+      auto r = FccCompliance::check_transmission(qint64(m_freqNominal), ui->TxFreqSpinBox->value(),
+                                                 m_modeTx, m_tune, m_passiveMode && !m_tune, isCq, m_licenseClass);
+      if (!r.allowed) {
+        m_bTxTime = false;
+        if (m_tune) stop_tuning();
+        if (m_transmitting || g_iptt == 1) haltTx("FCC guard: " + r.reason + " ");
+        engage_tx_lock(tr("FCC guard: %1").arg(r.reason));
+        if (m_complianceWarned != r.reason) {
+          m_complianceWarned = r.reason;
+          QString msg = r.reason;
+          QTimer::singleShot (0, [=] { // don't block guiUpdate
+            JTDXMessageBox::warning_message (this, "", tr ("Transmission blocked"),
+                tr ("JTDX blocked this transmission: %1.\n\nChange the frequency, mode or settings, then click Enable TX.").arg(msg));
+          });
         }
       }
     }
@@ -5604,11 +5986,13 @@ void MainWindow::guiUpdate()
       else if(m_ntx == 7) { txMsg=ui->genMsg->text(); }
       else if(m_ntx == 8) { txMsg=ui->freeTextMsg->currentText(); txMsg.remove(" ^"); }
       int msgLength=txMsg.trimmed().length();
-      if(!m_tune && (msgLength==0 || m_config.my_callsign().isEmpty() || (m_houndMode && (m_QSOProgress == CALLING || m_ntx == 6)))) { 
+      bool passiveCq = m_passiveMode && (txMsg.trimmed().startsWith("CQ ") || m_ntx == 6);
+      if(!m_tune && (msgLength==0 || m_config.my_callsign().isEmpty() || (m_houndMode && (m_QSOProgress == CALLING || m_ntx == 6)) || passiveCq)) { 
         haltedEmpty=true;
         if(m_houndMode) m_currentMessage=txMsg; else m_currentMessage.clear();
         if(msgLength==0) haltTx("Transmission of the empty message is not allowed ");
         else if(m_config.my_callsign().isEmpty()) haltTx("Transmission halted: user callsign is not configured ");
+        else if(passiveCq) haltTx("Transmission of CQ message is not allowed in passive mode ");
         else haltTx("Transmission of CQ message is not allowed in the Hound mode ");
       }
 	  else { ba=txMsg.toLocal8Bit(); }
@@ -5913,8 +6297,11 @@ void MainWindow::guiUpdate()
         && m_idleMinutes >= m_config.watchdog () && !m_passiveMode) {
       txwatchdog (true);       // switch off Enable Tx button
     }
-    // Passive mode: re-enable TX if it was disabled by system (not by user click)
-    if (m_passiveMode && !m_enableTx && !m_tune && !m_passiveTxUserDisabled) {
+    refresh_audio_output_device();
+    // Passive mode: re-enable TX after routine programmatic disables (end of
+    // QSO, target replied to someone else), never after a safety lock.
+    if (m_passiveMode && !m_enableTx && !m_tune && !m_passiveTxUserDisabled && m_txLockReason.isEmpty()
+        && (m_rigOk || m_config.rig_name().startsWith("None"))) {
       enableTx_mode(true);
       txwatchdog(false);  // reset watchdog
       if(m_config.write_decoded_debug())
@@ -7944,12 +8331,7 @@ void MainWindow::band_changed (Frequency f)
     // the old band's slot and load whatever was saved for the new band
     // (empty if first visit). Existing stations that have decayed past
     // the 5-min mark are pruned by update_candidate_panel.
-    if (oldband != newband && !oldband.isEmpty()) {
-      save_candidates_for_band(oldband);
-      restore_candidates_for_band(newband);
-      m_currentBand = newband;
-      update_candidate_panel();
-    }
+    if (oldband != newband) switch_passive_band(newband);
 //    m_lastBand.clear ();
     m_bandEdited = false;
     psk_Reporter->sendReport();      // Upload any queued spots before changing band
@@ -7976,9 +8358,29 @@ void MainWindow::band_changed (Frequency f)
     setXIT (ui->TxFreqSpinBox->value ());
     if (actualBandChange && m_config.atu_tune_on_band_change () && m_rigOk
         && !m_transmitting && !m_config.rig_name().startsWith("None")) {
-      if(m_config.write_decoded_debug())
-        writeToALLTXT("ATU: triggering rig tune cycle on band change");
-      m_config.transceiver_tune_atu ();
+      // The KX2/KX3/K3 ATU keeps a per-band memory, so one tune per band per
+      // session is enough; repeated tunes only add carriers on the air.
+      QString bandKey = m_config.bands ()->find (f);
+      QString why;
+      if (m_atuTunedBands.contains (bandKey)) {
+        why = tr("already tuned on %1 this session").arg(bandKey);
+      } else if (m_passiveMode && !m_txLockReason.isEmpty()) {
+        why = tr("TX is locked");
+      } else {
+        // The tune carrier sits at the dial frequency. Under automatic
+        // control (passive mode) it is not a response to anyone, so it is
+        // only allowed where 97.221(b) permits full automatic control.
+        auto r = FccCompliance::check_transmission (f, 0, m_modeTx, true, m_passiveMode, false, m_licenseClass);
+        if (!r.allowed) why = r.reason;
+      }
+      if (why.isEmpty()) {
+        m_atuTunedBands.insert (bandKey);
+        if(m_config.write_decoded_debug())
+          writeToALLTXT("ATU: triggering rig tune cycle on band change to " + bandKey);
+        m_config.transceiver_tune_atu ();
+      } else {
+        writeToALLTXT("ATU: band-change tune skipped: " + why);
+      }
     }
     qint64 fDelta = m_lastDisplayFreq - m_freqNominal;
     if (ui->outAttenuation->value() == 1 && m_outAttenuation != 1 ) {ui->outAttenuation->setValue (m_outAttenuation); m_outAttenuation = 1;}
@@ -8298,6 +8700,13 @@ void MainWindow::stopTuneATU() { on_tuneButton_clicked(false); m_bTxTime=false; 
 
 void MainWindow::on_stopTxButton_clicked()                    //Stop Tx
 {
+  // haltTx() sets m_haltTxWritten before calling us; anything else is the
+  // operator (button, Alt+H). An operator halt must stick: lock TX so
+  // passive mode doesn't re-arm it a second later.
+  bool operatorHalt = !m_haltTxWritten;
+  if (operatorHalt) {
+    if (m_passiveMode) engage_tx_lock(tr("Halt Tx pressed"));
+  }
   if (m_transmitting || m_tune) m_addtx = -1;
   if (m_tune) stop_tuning ();
   if (m_enableTx and !m_tuneup) { if(m_passiveMode && m_config.write_decoded_debug()) writeToALLTXT("EnableTx OFF by: Stop button"); enableTx_mode (false); }
@@ -8527,8 +8936,36 @@ void MainWindow::handle_transceiver_update (Transceiver::TransceiverState const&
       ui->S_meter_button->setText(Radio::convert_Smeter(s.level(),ui->S_meter_button->isChecked()));
   }
   if(m_config.do_pwr()) {
+    // Low-output watch: track the peak reported output of each TX and
+    // compare it with that band's normal level. On a QRP rig such as the
+    // KX2 a sustained drop means SWR fold-back or a sagging battery.
+    if (s.ptt ()) {
+      if (!m_rigState.ptt ()) { m_txPeakMw = 0; m_txPeakIsTune = m_tune; m_txPeakOurs = false; m_txPeakStartMs = QDateTime::currentMSecsSinceEpoch (); }
+      m_txPeakMw = qMax (m_txPeakMw, int (s.power ()));
+      if (m_tune) m_txPeakIsTune = true;
+      if (m_transmitting) m_txPeakOurs = true;
+    } else if (m_rigState.ptt () && !m_txPeakIsTune
+               // ignore key-ups JTDX did not start (ATU, TUNE or XMIT on the rig)
+               && m_txPeakOurs
+               // a TX halted within a few seconds has too few meter readings
+               && QDateTime::currentMSecsSinceEpoch () - m_txPeakStartMs >= 4000) {
+      QString band = m_config.bands ()->find (m_freqNominal);
+      double base = m_powerMonitor.baseline_mw (band);
+      auto v = m_powerMonitor.end_tx (band, m_txPeakMw);
+      if (v == PowerMonitor::Verdict::Low || v == PowerMonitor::Verdict::Tripped) {
+        QString why = tr("low RF output on %1: %2 W vs %3 W normal - check antenna/SWR or battery")
+          .arg (band).arg (m_txPeakMw / 1000., 0, 'f', 1).arg (base / 1000., 0, 'f', 1);
+        writeToALLTXT("Power monitor: " + why);
+        if (v == PowerMonitor::Verdict::Tripped) {
+          if (m_passiveMode) engage_tx_lock (why);
+          else update_autoseq_status (why);
+        }
+      }
+    }
     if (m_rigState.power() != s.power()) {
-      ui->PWRlabel->setText(QString {tr("Pwr<br>%1 W")}.arg (round(s.power()/1000.)));
+      // QRP rigs: show tenths of a watt below 10 W.
+      double w = s.power () / 1000.;
+      ui->PWRlabel->setText(QString {tr("Pwr<br>%1 W")}.arg (w, 0, 'f', w < 10. ? 1 : 0));
     }
     if (m_rigState.swr() != s.swr()) {
       if (s.swr() > 0) {
@@ -8599,6 +9036,11 @@ void MainWindow::handle_transceiver_update (Transceiver::TransceiverState const&
 
   displayDialFrequency ();
   ui->readFreq->setStyleSheet(ui->readFreq->styleSheet().left(230)+QString("background: %1;\n color: %2;\n}").arg(Radio::convert_dark("#00ff00",m_useDarkStyle),Radio::convert_dark("#000000",m_useDarkStyle)));
+  if (!m_rigOk && m_rigRetryCount > 0) {
+    writeToALLTXT(QString("Rig control restored after %1 retries").arg(m_rigRetryCount));
+    update_autoseq_status(tr("Rig control restored"));
+  }
+  m_rigRetryCount = 0;
   m_rigOk=true;
   ui->readFreq->setEnabled (false);
   ui->readFreq->setText (s.split () ? "S" : "");
@@ -8622,6 +9064,20 @@ void MainWindow::handle_transceiver_failure (QString const& reason)
 void MainWindow::rigFailure (QString const& reason, QString const& detail)
 {
   static bool first_error {true};
+  if (m_passiveMode && !m_config.rig_name().startsWith("None")) {
+    // Unattended: a modal dialog would stall the station until someone
+    // comes back. Retry with backoff instead (10 s, 20 s, 40 s ... 5 min).
+    // TX stays halted while the rig is down (m_rigOk is false).
+    if (m_rigRetryPending) return;  // one reconnect at a time
+    int delay_s = qMin (300, 10 << qMin (m_rigRetryCount, 5));
+    ++m_rigRetryCount;
+    QString msg = tr("Rig control error (%1) — retry %2 in %3 s").arg(detail).arg(m_rigRetryCount).arg(delay_s);
+    update_autoseq_status(msg);
+    writeToALLTXT(msg);
+    m_rigRetryPending = true;
+    QTimer::singleShot (delay_s * 1000, this, [this] { m_rigRetryPending = false; rigOpen (); });
+    return;
+  }
   if (first_error) {
       // one automatic retry
       QTimer::singleShot (0, this, SLOT (rigOpen ()));

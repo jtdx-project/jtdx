@@ -36,6 +36,7 @@ public:
     QString continent;              // 2-letter, populated from logbook on first sighting
     QString grid;                   // 4 or 6 char locator, last seen value
     int distance_km = 0;            // computed once continent/grid known
+    QHash<QString, qint64> recent_callers; // others calling this station -> last time seen
     bool is_cqing_now () const;     // CQ in last 30 sec
     int avg_snr () const;
     double reply_rate () const;     // fraction of times we called → they replied
@@ -66,6 +67,11 @@ public:
   // last ~60s, they're probably still in that QSO. Helps Phase 5 (busy
   // detection without consuming retries).
   bool is_busy_now (QString const& base_call, qint64 now_ms) const;
+
+  // Number of other stations heard calling this station in the last
+  // window_ms, not counting its current QSO partner or us. A large pileup
+  // means a low chance that our call gets picked.
+  int pileup (QString const& base_call, qint64 now_ms, qint64 window_ms = 45000) const;
 
   // Drop entries we haven't heard from in N minutes (housekeeping).
   void prune (qint64 now_ms, int keep_minutes = 120);

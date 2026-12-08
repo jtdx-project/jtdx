@@ -15,7 +15,45 @@ A personal fork of [JTDX](https://github.com/jtdx-project/jtdx) with extra passi
 - **Cooldown breakthrough** — a station on cooldown that calls *us* directly is taken off cooldown and switched to as top priority.
 - **Region targeting** — Phase-4 filter that demotes basic-priority stations from continents that PSK Reporter says aren't currently hearing us. Sample-size guarded; never blocks new-DXCC/new-call categories.
 - **Busy-with-others handling** — pauses retry counter while target is mid-QSO with a different station instead of burning retries.
-- **Staleness give-up** — bails on a station early if no decode from them in the last 2 TR periods.
+- **Staleness give-up** — bails on a station early after two of its TX slots pass with no decode (three for stations the current goal is hunting).
+
+### Passive goals
+Choose what the unattended bot optimizes for in the menu next to **Passive mode → Passive goal**:
+
+| Goal | Prefers | Calls per station |
+|---|---|---|
+| Balanced | JTDX highlight priority + behavior (old behavior) | configured count |
+| Max QSO rate | loud, recently heard, idle operators with no pileup | count − 1 (min 2) |
+| New DXCC | entities never worked, then new on this band | +4 for targets (max 12) |
+| New regions | new CQ/ITU zones, grids, then distance | +4 for targets |
+| New callsigns | calls never worked on any band | +4 for targets |
+| Long-distance DX | great-circle distance (8000 km+ = target) | +4 for targets |
+
+Novelty is looked up in the logbook directly, so goals work whatever highlight options are enabled. Hover a row in the candidate panel to see why it scored the way it did. All goals still skip stations already worked on this band and mode, and avoid stations that are busy or in a pileup.
+
+### FCC guard and unattended safety (US operators)
+- **License class** (menu → License class (FCC)): blocks any transmission, TUNE included, whose signal falls outside your RTTY/data privileges (47 CFR 97.301/97.305). For 60 m, the signal must sit inside one of the five channels (97.303(h)). Default is *Not enforced*.
+- **Automatic-control rules while passive mode drives TX** (97.221): passive mode never calls CQ, and refuses to transmit on 60 m. On HF outside the 97.221(b) sub-bands it only answers stations (responding to interrogation). On 6 m and up, automatic control is fully allowed.
+- **Safety lock**: Halt Tx (button, Alt+H or a remote UDP halt), the FCC guard, a WSPR guard-band hit, and low RF output all lock TX off. Passive mode never re-arms TX while locked; only clicking Enable TX clears the lock.
+- **No keying at startup**: passive mode starts locked unless **Resume passive TX at startup** is checked.
+
+The guard does not check power limits (e.g. 200 W PEP on 30 m), and it cannot tell whether the station you answer is itself under local control. Those remain the control operator's responsibility.
+
+### Auto band switching
+Menu next to **Passive mode → Auto band switching** (off by default), with **Bands for auto switching** to pick the candidates (80–10 m preselected; 160 m and 6 m available).
+- **What it weighs**: the sun's elevation at your grid (day, night, greyline, season), solar flux and Kp fetched from NOAA SWPC every 3 hours, and how many stations JTDX actually decoded on each band during recent visits. Fresh decode counts outweigh the model, so a band that is open beyond expectation wins.
+- **When it moves**: checked once a minute after a decode cycle. It stays at least 15 minutes on a band, or leaves after 6 minutes if the band is dead (under 2 decodes per cycle). It switches only when the best band beats the current one by a clear margin, and never while a QSO may be open (TX in the last three cycles).
+- **Compliance**: a band is a candidate only if its FT8/FT4 frequency passes the license and automatic-control checks. 60 m is never chosen in passive mode.
+- **Tuning**: band changes use the normal *ATU tune on band change* path, with the same rules. With passive mode in control on HF outside the 97.221(b) sub-bands, no tune carrier is sent. The KX2 ATU recalls each band's stored match, so tune each candidate band once by hand.
+- Each decision and the reason for it go to ALL.TXT (`Auto band: ...`).
+
+### Elecraft KX2 / KX3 / K3 and unattended rig handling
+- **ATU button works with every split mode**: the tune request was dropped when split was set to *Fake It*; it is now forwarded.
+- **Correct ATU command per rig**: Elecraft rigs get the documented switch tap directly (KX2 `SWT20;`, KX3 `SWT44;`, K3/K3S `SWT19;`). Hamlib's generic tuner call sends a Kenwood command Elecraft firmware ignores, so it is skipped for these rigs.
+- **ATU tune on band change, once per band per session**: the KX2 ATU remembers each band, so it is not retuned on every hop. It is skipped when the tune carrier would fall outside your license privileges, when TX is locked, or when passive mode is in control on HF outside the 97.221(b) sub-bands (an unattended tune carrier answers no one). Tune once by hand on each band before leaving the station.
+- **Low-output protection** (needs **Output power** checked in Settings → Radio): JTDX keeps the normal output level per band. If the output stays below half of it for 3 transmissions in a row, it means SWR fold-back or a weak battery: passive mode locks TX, and attended mode shows a warning. The power label shows tenths of a watt below 10 W.
+- **Rig link drops no longer stall an unattended station**: in passive mode JTDX retries the CAT connection with backoff (10 s up to 5 min) instead of opening a modal dialog. TX stays off until the rig answers again.
+- **Passive-mode preflight**: turning passive mode on turns AutoSeq on and warns about a missing callsign/grid, auto-log, license class, rig connection, and the Output power reading. While TX is locked, the Enable TX tooltip shows why.
 
 ### Integrations
 - **PSK Reporter self-monitor** — periodic poll of `pskreporter.info` for reception reports of your own callsign. Status box at bottom of main window with TX-success rate (X/N TX heard %), unique RX count, DXCC count, last-spot age, best SNR, continent breakdown. Audible alert if nobody hears you despite recent TX.

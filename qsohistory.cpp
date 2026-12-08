@@ -392,6 +392,22 @@ unsigned QsoHistory::last_heard(QString const& callsign) const
     return it.value ().time;
 }
 
+QString QsoHistory::fresh_caller(QString const& exclude) const
+{
+    if (!_working || max_r_time == 0) return QString ();
+    QString ex = Radio::base_callsign (exclude);
+    QString best;
+    Status bestStatus = NONE;
+    for (auto it = _data.constBegin (); it != _data.constEnd (); ++it) {
+        QSO const& t = it.value ();
+        if (t.status != RREPORT && t.status != RRREPORT) continue;
+        if (t.time != max_r_time) continue;
+        if (it.key () == ex || _blackdata.contains (it.key ())) continue;
+        if (t.status > bestStatus) { bestStatus = t.status; best = it.key (); }
+    }
+    return best;
+}
+
 QsoHistory::Status QsoHistory::status(QString const& callsign, QString &grid)
 {
     if (_working)

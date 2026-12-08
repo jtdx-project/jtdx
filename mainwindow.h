@@ -39,6 +39,10 @@
 #include "JTDXMessageBox.hpp"
 #include "qsohistory.h"
 #include "StationTracker.h"
+#include "PassiveGoal.h"
+#include "FccCompliance.h"
+#include "PowerMonitor.h"
+#include "BandPlanner.h"
 #include "JTDXDateTime.h"
 
 
@@ -50,6 +54,7 @@ namespace Ui {
 class QProcessEnvironment;
 class QSettings;
 class QNetworkAccessManager;
+class SolarFeed;
 class QLineEdit;
 class QFont;
 class QHostInfo;
@@ -108,6 +113,8 @@ public:
     int color_priority = 0;        // for color-coding (mirrors displaytext priority)
     bool worked_before = false;          // any band/mode
     bool worked_before_band_mode = false;// this band+mode (strike-through trigger)
+    QString wb4_key;                     // band+mode the worked-before flags were computed for
+    QString why;                         // scoring explanation (tooltip)
   };
 
 public slots:
@@ -124,7 +131,16 @@ public slots:
   void readFromStdout();
   void process_Auto();
   // Passive-mode candidate selection helpers
-  int  passive_score_candidate(QString const& call, int prio, int distance_km, QString const& continent);
+  PassiveGoal::Features passive_features(QString const& call, int prio, QString const& grid, QString const& continent);
+  int  passive_retry_budget(QString const& call, int prio, QString const& grid);
+  void switch_passive_band(QString const& band);
+  void engage_tx_lock(QString const& reason);
+  QString pending_tx_message() const;
+  void setup_passive_menus();
+  bool band_combo_entry(QString const& band, int& index, Frequency& f) const;
+  void note_band_cycle(int decodes);
+  void auto_band_tick();
+  void refresh_audio_output_device();
   void passive_apply_cooldown(QString const& call, int duration_minutes_base);
   void passive_load_cooldowns();
   void passive_save_cooldowns();
@@ -640,6 +656,36 @@ private:
   bool m_settingsRestoring = false;  // true during readSettings to suppress side effects in toggled handlers
   bool m_programmaticEnableTx;   // true when enableTx_mode() is calling, not user click
   QProcess * m_webServerProcess;
+  // Goal / compliance / unattended-safety state (menu-driven, persisted).
+  PassiveGoal::Goal m_passiveGoal = PassiveGoal::Goal::Balanced;
+  // Automatic band switching (menu-driven, persisted).
+  bool m_autoBand = false;
+  QStringList m_autoBandList;
+  SolarFeed * m_solarFeed = nullptr;
+  QHash<QString, BandPlanner::Observed> m_bandObserved;  // per band, this session
+  qint64 m_bandArrivedMs = 0;        // when we arrived on m_currentBand
+  qint64 m_lastAutoBandCheckMs = 0;
+  QString m_autoBandWhy;             // last "staying" reason logged
+  QAudioDeviceInfo m_txAudioDevice;  // device the TX audio stream was last built on
+  qint64 m_lastAudioCheckMs = 0;
+  bool m_audioOutputMissing = false;
+  FccCompliance::LicenseClass m_licenseClass = FccCompliance::LicenseClass::NotEnforced;
+  bool m_resumeTxAtStartup = false;  // re-arm passive TX automatically after launch
+  // Non-empty while TX is locked off by a safety event (Halt pressed,
+  // watchdog, compliance block, low output, startup). Passive mode
+  // never re-enables TX while locked; only the operator clicking Enable TX
+  // clears it.
+  QString m_txLockReason;
+  PowerMonitor m_powerMonitor;       // low RF output watch (needs CAT power reading)
+  int m_txPeakMw = 0;                // peak reported output during the current TX
+  bool m_txPeakIsTune = false;       // current TX includes a TUNE carrier
+  bool m_txPeakOurs = false;         // current rig PTT period includes a JTDX transmission
+  QString m_enableTxTip;             // Enable TX tooltip to restore after a lock clears
+  int m_rigRetryCount = 0;
+  bool m_rigRetryPending = false;    // a passive-mode reconnect is scheduled
+  qint64 m_txPeakStartMs = 0;        // when the current TX began (rig PTT on)           // passive-mode rig reconnect attempts since last success
+  QSet<QString> m_atuTunedBands;     // bands the ATU was tuned on this session
+  QString m_complianceWarned;        // last FCC-guard reason shown in a dialog
   bool m_autofilter;
   bool m_houndMode;
   bool m_commonFT8b;
