@@ -4635,6 +4635,28 @@ void MainWindow::process_Auto()
     hisCall = m_hisCall;  // now empty
     grid = m_hisGrid;
   }
+  // Passive mode: a station that is already answering us (sent a report or an
+  // R+report) wins over a target that has not answered yet. Without this JTDX
+  // kept calling a silent station while another one waited for our RR73.
+  if (m_passiveMode && !m_houndMode && !hisCall.isEmpty()) {
+    QString tgrid;
+    QsoHistory::Status cur = m_qsoHistory.status(hisCall, tgrid);
+    // Only while we are still calling: nothing but a CQ has come from the target.
+    bool stillCalling = cur == QsoHistory::NONE || cur == QsoHistory::RFIN || cur == QsoHistory::RCQ
+                        || cur == QsoHistory::SCQ || cur == QsoHistory::SCALL || cur == QsoHistory::SREPORT;
+    if (stillCalling) {
+      QString caller = m_qsoHistory.fresh_caller(hisCall);
+      if (!caller.isEmpty() && !m_passiveCooldown.contains(caller)) {
+        writeToALLTXT(QString("Passive mode: %1 is answering us, switching from %2").arg(caller).arg(hisCall));
+        update_autoseq_status(tr("%1 answered, switching from %2").arg(caller).arg(hisCall));
+        if (m_transmitting) haltTx(QString(" answering caller: switching from %1 to %2").arg(hisCall).arg(caller));
+        clearDXfields(QString(" cleared, caller waiting"));
+        ui->dxCallEntry->setText(caller);
+        hisCall = m_hisCall;
+        grid = m_hisGrid;
+      }
+    }
+  }
   if (!hisCall.isEmpty ()) {
     if (m_houndMode) count = -1; //marker for changing status to FIN when status is RRR73
     m_status = m_qsoHistory.autoseq(hisCall,grid,rpt,rx,tx,time,count,prio,mode);
