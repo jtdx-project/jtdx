@@ -10,6 +10,7 @@
 #include "FccCompliance.h"
 #include "PassiveGoal.h"
 #include "StationTracker.h"
+#include "PowerMonitor.h"
 
 namespace
 {
@@ -222,6 +223,38 @@ namespace
   }
 }
 
+static void test_power_monitor ()
+{
+  using V = PowerMonitor::Verdict;
+  PowerMonitor m;
+  // Rig that never reports power: never trips.
+  CHECK (m.end_tx ("20m", 0) == V::NoData);
+  CHECK (m.end_tx ("20m", 0) == V::NoData);
+  // KX2 at 10 W on 20 m: first reading sets the baseline.
+  CHECK (m.end_tx ("20m", 10000) == V::NoData);
+  CHECK (m.end_tx ("20m", 9800) == V::Ok);
+  // Small drop (battery sag) is fine and follows the baseline.
+  CHECK (m.end_tx ("20m", 8000) == V::Ok);
+  CHECK (m.baseline_mw ("20m") < 10000 && m.baseline_mw ("20m") > 8000);
+  // SWR fold-back to ~2 W: three low TXs in a row trip.
+  CHECK (m.end_tx ("20m", 2000) == V::Low);
+  CHECK (m.end_tx ("20m", 1500) == V::Low);
+  CHECK (m.end_tx ("20m", 0) == V::Tripped);
+  // A good TX clears the streak.
+  m.clear_streak ();
+  CHECK (m.end_tx ("20m", 9500) == V::Ok);
+  CHECK (m.streak () == 0);
+  // One low TX between good ones never trips.
+  CHECK (m.end_tx ("20m", 1000) == V::Low);
+  CHECK (m.end_tx ("20m", 9000) == V::Ok);
+  CHECK (m.streak () == 0);
+  // Baselines are per band (KX2 PC max differs by band).
+  CHECK (m.end_tx ("40m", 12000) == V::NoData);
+  CHECK (m.end_tx ("40m", 11000) == V::Ok);
+  m.reset ();
+  CHECK (m.baseline_mw ("20m") == 0.);
+}
+
 int main ()
 {
   test_privileges ();
@@ -230,6 +263,7 @@ int main ()
   test_retry_budget ();
   test_goal_keys ();
   test_station_tracker ();
+  test_power_monitor ();
   std::printf ("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

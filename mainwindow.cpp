@@ -2306,7 +2306,9 @@ void MainWindow::on_enableTxButton_clicked (bool checked)
     if (checked && !m_txLockReason.isEmpty()) {
       writeToALLTXT("TX lock cleared by operator (was: " + m_txLockReason + ")");
       m_txLockReason.clear();
+      m_powerMonitor.reset();  // operator may have changed power or fixed the antenna
       m_complianceWarned.clear();
+      if (!m_enableTxTip.isNull()) ui->enableTxButton->setToolTip(m_enableTxTip);
     }
   }
   statusUpdate ();
@@ -3220,8 +3222,19 @@ void MainWindow::on_actionPassiveMode_toggled(bool checked)
     // dialog, otherwise the logbook never learns they're worked and the bot
     // keeps calling the same stations.
     QStringList warn;
+    if (m_config.my_callsign().isEmpty() || m_config.my_grid().isEmpty()) warn << tr("callsign/grid not set");
     if (!m_config.autolog()) warn << tr("auto-log is off (Settings > Reporting)");
     if (m_licenseClass == FccCompliance::LicenseClass::NotEnforced) warn << tr("license class not set");
+    if (!m_rigOk && !m_config.rig_name().startsWith("None")) warn << tr("rig not connected");
+    if (!m_config.do_pwr() && !m_config.rig_name().startsWith("None"))
+      warn << tr("Output power reading off, so low-output protection is inactive (Settings > Radio)");
+    // Passive mode drives the QSO through AutoSeq; turn it on rather than
+    // leaving the operator to discover why nothing answers.
+    if (!m_autoseq) {
+      ui->AutoSeqButton->setChecked(true);
+      on_AutoSeqButton_clicked(true);
+      writeToALLTXT("Passive mode: AutoSeq turned on");
+    }
     if (!warn.isEmpty()) {
       update_autoseq_status(tr("Passive: %1").arg(warn.join("; ")));
       writeToALLTXT("Passive mode warnings: " + warn.join("; "));
@@ -3375,6 +3388,15 @@ void MainWindow::on_atuButton_clicked()
     update_autoseq_status(tr("ATU: skipped (transmitting)"));
     return;
   }
+  {
+    auto r = FccCompliance::check_privileges (m_freqNominal, m_freqNominal + 1, m_licenseClass);
+    if (!r.allowed) {
+      update_autoseq_status(tr("ATU: blocked — %1").arg(r.reason));
+      return;
+    }
+  }
+  note_operator_activity();
+  m_atuTunedBands.insert (m_config.bands ()->find (m_freqNominal));
   if(m_config.write_decoded_debug())
     writeToALLTXT("ATU: manual tune triggered from button");
   update_autoseq_status(tr("ATU: triggering rig tune cycle"));
@@ -3909,6 +3931,8 @@ void MainWindow::engage_tx_lock(QString const& reason)
   m_txLockReason = reason;
   if (m_enableTx) enableTx_mode(false);
   m_bTxTime = false;
+  if (m_enableTxTip.isNull()) m_enableTxTip = ui->enableTxButton->toolTip();
+  ui->enableTxButton->setToolTip(tr("TX locked: %1\nClick to re-arm.").arg(reason));
   if (fresh) {
     writeToALLTXT("TX locked: " + reason);
     update_autoseq_status(tr("TX locked: %1 — click Enable TX to resume").arg(reason));
@@ -6143,7 +6167,8 @@ void MainWindow::guiUpdate()
     }
     // Passive mode: re-enable TX after routine programmatic disables (end of
     // QSO, target replied to someone else), never after a safety lock.
-    if (m_passiveMode && !m_enableTx && !m_tune && !m_passiveTxUserDisabled && m_txLockReason.isEmpty()) {
+    if (m_passiveMode && !m_enableTx && !m_tune && !m_passiveTxUserDisabled && m_txLockReason.isEmpty()
+        && (m_rigOk || m_config.rig_name().startsWith("None"))) {
       enableTx_mode(true);
       txwatchdog(false);  // reset watchdog
       if(m_config.write_decoded_debug())
@@ -8200,9 +8225,29 @@ void MainWindow::band_changed (Frequency f)
     setXIT (ui->TxFreqSpinBox->value ());
     if (actualBandChange && m_config.atu_tune_on_band_change () && m_rigOk
         && !m_transmitting && !m_config.rig_name().startsWith("None")) {
-      if(m_config.write_decoded_debug())
-        writeToALLTXT("ATU: triggering rig tune cycle on band change");
-      m_config.transceiver_tune_atu ();
+      // The KX2/KX3/K3 ATU keeps a per-band memory, so one tune per band per
+      // session is enough; repeated tunes only add carriers on the air.
+      QString bandKey = m_config.bands ()->find (f);
+      QString why;
+      if (m_atuTunedBands.contains (bandKey)) {
+        why = tr("already tuned on %1 this session").arg(bandKey);
+      } else if (m_passiveMode && !m_txLockReason.isEmpty()) {
+        why = tr("TX is locked");
+      } else {
+        // The tune carrier sits at the dial frequency. Under automatic
+        // control (passive mode) it is not a response to anyone, so it is
+        // only allowed where 97.221(b) permits full automatic control.
+        auto r = FccCompliance::check_transmission (f, 0, m_modeTx, true, m_passiveMode, false, m_licenseClass);
+        if (!r.allowed) why = r.reason;
+      }
+      if (why.isEmpty()) {
+        m_atuTunedBands.insert (bandKey);
+        if(m_config.write_decoded_debug())
+          writeToALLTXT("ATU: triggering rig tune cycle on band change to " + bandKey);
+        m_config.transceiver_tune_atu ();
+      } else {
+        writeToALLTXT("ATU: band-change tune skipped: " + why);
+      }
     }
     qint64 fDelta = m_lastDisplayFreq - m_freqNominal;
     if (ui->outAttenuation->value() == 1 && m_outAttenuation != 1 ) {ui->outAttenuation->setValue (m_outAttenuation); m_outAttenuation = 1;}
@@ -8759,8 +8804,33 @@ void MainWindow::handle_transceiver_update (Transceiver::TransceiverState const&
       ui->S_meter_button->setText(Radio::convert_Smeter(s.level(),ui->S_meter_button->isChecked()));
   }
   if(m_config.do_pwr()) {
+    // Low-output watch: track the peak reported output of each TX and
+    // compare it with that band's normal level. On a QRP rig such as the
+    // KX2 a sustained drop means SWR fold-back or a sagging battery.
+    if (s.ptt ()) {
+      if (!m_rigState.ptt ()) { m_txPeakMw = 0; m_txPeakIsTune = m_tune; m_txPeakStartMs = QDateTime::currentMSecsSinceEpoch (); }
+      m_txPeakMw = qMax (m_txPeakMw, int (s.power ()));
+      if (m_tune) m_txPeakIsTune = true;
+    } else if (m_rigState.ptt () && !m_txPeakIsTune
+               // a TX halted within a few seconds has too few meter readings
+               && QDateTime::currentMSecsSinceEpoch () - m_txPeakStartMs >= 4000) {
+      QString band = m_config.bands ()->find (m_freqNominal);
+      double base = m_powerMonitor.baseline_mw (band);
+      auto v = m_powerMonitor.end_tx (band, m_txPeakMw);
+      if (v == PowerMonitor::Verdict::Low || v == PowerMonitor::Verdict::Tripped) {
+        QString why = tr("low RF output on %1: %2 W vs %3 W normal - check antenna/SWR or battery")
+          .arg (band).arg (m_txPeakMw / 1000., 0, 'f', 1).arg (base / 1000., 0, 'f', 1);
+        writeToALLTXT("Power monitor: " + why);
+        if (v == PowerMonitor::Verdict::Tripped) {
+          if (m_passiveMode) engage_tx_lock (why);
+          else update_autoseq_status (why);
+        }
+      }
+    }
     if (m_rigState.power() != s.power()) {
-      ui->PWRlabel->setText(QString {tr("Pwr<br>%1 W")}.arg (round(s.power()/1000.)));
+      // QRP rigs: show tenths of a watt below 10 W.
+      double w = s.power () / 1000.;
+      ui->PWRlabel->setText(QString {tr("Pwr<br>%1 W")}.arg (w, 0, 'f', w < 10. ? 1 : 0));
     }
     if (m_rigState.swr() != s.swr()) {
       if (s.swr() > 0) {
@@ -8831,6 +8901,11 @@ void MainWindow::handle_transceiver_update (Transceiver::TransceiverState const&
 
   displayDialFrequency ();
   ui->readFreq->setStyleSheet(ui->readFreq->styleSheet().left(230)+QString("background: %1;\n color: %2;\n}").arg(Radio::convert_dark("#00ff00",m_useDarkStyle),Radio::convert_dark("#000000",m_useDarkStyle)));
+  if (!m_rigOk && m_rigRetryCount > 0) {
+    writeToALLTXT(QString("Rig control restored after %1 retries").arg(m_rigRetryCount));
+    update_autoseq_status(tr("Rig control restored"));
+  }
+  m_rigRetryCount = 0;
   m_rigOk=true;
   ui->readFreq->setEnabled (false);
   ui->readFreq->setText (s.split () ? "S" : "");
@@ -8854,6 +8929,20 @@ void MainWindow::handle_transceiver_failure (QString const& reason)
 void MainWindow::rigFailure (QString const& reason, QString const& detail)
 {
   static bool first_error {true};
+  if (m_passiveMode && !m_config.rig_name().startsWith("None")) {
+    // Unattended: a modal dialog would stall the station until someone
+    // comes back. Retry with backoff instead (10 s, 20 s, 40 s ... 5 min).
+    // TX stays halted while the rig is down (m_rigOk is false).
+    if (m_rigRetryPending) return;  // one reconnect at a time
+    int delay_s = qMin (300, 10 << qMin (m_rigRetryCount, 5));
+    ++m_rigRetryCount;
+    QString msg = tr("Rig control error (%1) — retry %2 in %3 s").arg(detail).arg(m_rigRetryCount).arg(delay_s);
+    update_autoseq_status(msg);
+    writeToALLTXT(msg);
+    m_rigRetryPending = true;
+    QTimer::singleShot (delay_s * 1000, this, [this] { m_rigRetryPending = false; rigOpen (); });
+    return;
+  }
   if (first_error) {
       // one automatic retry
       QTimer::singleShot (0, this, SLOT (rigOpen ()));

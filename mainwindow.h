@@ -41,6 +41,7 @@
 #include "StationTracker.h"
 #include "PassiveGoal.h"
 #include "FccCompliance.h"
+#include "PowerMonitor.h"
 #include "JTDXDateTime.h"
 
 
@@ -661,6 +662,14 @@ private:
   // clears it.
   QString m_txLockReason;
   qint64 m_lastOperatorMs = 0;
+  PowerMonitor m_powerMonitor;       // low RF output watch (needs CAT power reading)
+  int m_txPeakMw = 0;                // peak reported output during the current TX
+  bool m_txPeakIsTune = false;       // current TX includes a TUNE carrier
+  QString m_enableTxTip;             // Enable TX tooltip to restore after a lock clears
+  int m_rigRetryCount = 0;
+  bool m_rigRetryPending = false;    // a passive-mode reconnect is scheduled
+  qint64 m_txPeakStartMs = 0;        // when the current TX began (rig PTT on)           // passive-mode rig reconnect attempts since last success
+  QSet<QString> m_atuTunedBands;     // bands the ATU was tuned on this session
   QString m_complianceWarned;        // last FCC-guard reason shown in a dialog
   bool m_autofilter;
   bool m_houndMode;

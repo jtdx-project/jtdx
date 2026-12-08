@@ -1400,17 +1400,32 @@ void HamlibTransceiver::do_ptt (bool on)
 void HamlibTransceiver::tune_atu () noexcept
 {
   if (is_dummy_ || !rig_) return;
-  // Try Hamlib's RIG_FUNC_TUNER first (works on rigs where backend implements it).
-  int rc = rig_set_func (rig_.data (), RIG_VFO_CURR, RIG_FUNC_TUNER, 1);
-  if (rc == RIG_OK)
+  // Elecraft rigs: Hamlib's generic Kenwood RIG_FUNC_TUNER sends "AC110;",
+  // which Elecraft firmware does not understand, so go straight to the
+  // documented switch-tap codes (Programmer's Reference, SWT table):
+  // KX2 ATU = SWT20, KX3 ATU TUNE = SWT44, K3/K3S ATU TUNE = SWT19.
+  QString mfg = rig_->caps && rig_->caps->mfg_name ? QString::fromLatin1 (rig_->caps->mfg_name) : QString {};
+  QString model = rig_->caps && rig_->caps->model_name ? QString::fromLatin1 (rig_->caps->model_name) : QString {};
+  bool elecraft = mfg.contains ("Elecraft", Qt::CaseInsensitive);
+  char const * cmd = "SWT20;";
+  if (elecraft)
     {
-      qDebug () << "HamlibTransceiver::tune_atu: rig_set_func(RIG_FUNC_TUNER) OK";
-      return;
+      if (model.contains ("KX3", Qt::CaseInsensitive)) cmd = "SWT44;";
+      else if (model.startsWith ("K3", Qt::CaseInsensitive) || model.startsWith ("K4", Qt::CaseInsensitive)) cmd = "SWT19;";
+      else cmd = "SWT20;";
     }
-  qDebug () << "HamlibTransceiver::tune_atu: rig_set_func failed rc=" << rc << ", trying raw SWT20; fallback";
-  // Fallback: write Elecraft SWT20; (short press ATU key) directly to the open serial port.
-  // This is a fire-and-forget command; KX2/KX3/K3 accept it.
-  char const cmd[] = "SWT20;";
+  else
+    {
+      // Try Hamlib's RIG_FUNC_TUNER first (works on rigs whose backend implements it).
+      int rc = rig_set_func (rig_.data (), RIG_VFO_CURR, RIG_FUNC_TUNER, 1);
+      if (rc == RIG_OK)
+        {
+          qDebug () << "HamlibTransceiver::tune_atu: rig_set_func(RIG_FUNC_TUNER) OK";
+          return;
+        }
+      qDebug () << "HamlibTransceiver::tune_atu: rig_set_func failed rc=" << rc << ", trying raw SWT20; fallback";
+    }
+  size_t len = strlen (cmd);
   int fd = rig_->state.rigport.fd;
   if (fd < 0)
     {
@@ -1425,21 +1440,21 @@ void HamlibTransceiver::tune_atu () noexcept
       return;
     }
   DWORD written = 0;
-  if (!WriteFile (h, cmd, sizeof (cmd) - 1, &written, nullptr))
+  if (!WriteFile (h, cmd, static_cast<DWORD> (len), &written, nullptr))
     {
       qWarning () << "HamlibTransceiver::tune_atu: WriteFile failed, err=" << GetLastError ();
       return;
     }
   FlushFileBuffers (h);
 #else
-  ssize_t n = ::write (fd, cmd, sizeof (cmd) - 1);
+  ssize_t n = ::write (fd, cmd, len);
   if (n < 0)
     {
       qWarning () << "HamlibTransceiver::tune_atu: write failed";
       return;
     }
 #endif
-  qDebug () << "HamlibTransceiver::tune_atu: SWT20; sent via raw write";
+  qDebug () << "HamlibTransceiver::tune_atu:" << cmd << "sent via raw write (" << mfg << model << ")";
 }
 
 void HamlibTransceiver::set_conf (char const * item, char const * value)

@@ -249,6 +249,7 @@ set (wsjtx_CXXSRCS
   StationTracker.cpp
   FccCompliance.cpp
   PassiveGoal.cpp
+  PowerMonitor.cpp
   wsprnet.cpp
   WSPRBandHopping.cpp
   JTDXMessageBox.cpp
@@ -1629,6 +1630,7 @@ if (JTDX_BUILD_LOGIC_TESTS)
     tests/test_passive_logic.cpp
     FccCompliance.cpp
     PassiveGoal.cpp
+    PowerMonitor.cpp
     StationTracker.cpp
     Radio.cpp
     )

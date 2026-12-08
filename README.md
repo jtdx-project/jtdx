@@ -40,6 +40,14 @@ Novelty is looked up in the logbook directly, so goals work whatever highlight o
 
 The guard does not check power limits (e.g. 200 W PEP on 30 m), and it cannot tell whether the station you answer is itself under local control. Those remain the control operator's responsibility.
 
+### Elecraft KX2 / KX3 / K3 and unattended rig handling
+- **ATU button works with every split mode**: the tune request was dropped when split was set to *Fake It*; it is now forwarded.
+- **Correct ATU command per rig**: Elecraft rigs get the documented switch tap directly (KX2 `SWT20;`, KX3 `SWT44;`, K3/K3S `SWT19;`). Hamlib's generic tuner call sends a Kenwood command Elecraft firmware ignores, so it is skipped for these rigs.
+- **ATU tune on band change, once per band per session**: the KX2 ATU remembers each band, so it is not retuned on every hop. It is skipped when the tune carrier would fall outside your license privileges, when TX is locked, or when passive mode is in control on HF outside the 97.221(b) sub-bands (an unattended tune carrier answers no one). Tune once by hand on each band before leaving the station.
+- **Low-output protection** (needs **Output power** checked in Settings → Radio): JTDX keeps the normal output level per band. If the output stays below half of it for 3 transmissions in a row, it means SWR fold-back or a weak battery: passive mode locks TX, and attended mode shows a warning. The power label shows tenths of a watt below 10 W.
+- **Rig link drops no longer stall an unattended station**: in passive mode JTDX retries the CAT connection with backoff (10 s up to 5 min) instead of opening a modal dialog. TX stays off until the rig answers again.
+- **Passive-mode preflight**: turning passive mode on turns AutoSeq on and warns about a missing callsign/grid, auto-log, license class, rig connection, and the Output power reading. While TX is locked, the Enable TX tooltip shows why.
+
 ### Integrations
 - **PSK Reporter self-monitor** — periodic poll of `pskreporter.info` for reception reports of your own callsign. Status box at bottom of main window with TX-success rate (X/N TX heard %), unique RX count, DXCC count, last-spot age, best SNR, continent breakdown. Audible alert if nobody hears you despite recent TX.
 - **Wavelog direct upload** — POSTs each logged QSO directly to a Wavelog server. Replaces the need for a separate WaveLogGate process. Reads existing WaveLogGate `config.json` automatically on first run; full UI under Settings → Reporting.
