@@ -62,7 +62,32 @@ void StationTracker::note_decode (QString const& sender_call, QString const& tar
       b.currently_in_qso_with = new_partner;
       b.currently_in_qso_since_ms = now_ms;
     }
+    // Record the sender as one of the callers queued on the target, so we
+    // can estimate pileup size when deciding whether to call the target.
+    if (new_partner.length () >= 3 && new_partner != base) {
+      Behavior& t = data_[new_partner];
+      t.recent_callers.insert (base, now_ms);
+      if (t.recent_callers.size () > 64) {
+        // Keep the hash bounded on very busy bands.
+        QMutableHashIterator<QString, qint64> it (t.recent_callers);
+        while (it.hasNext ()) { it.next (); if (now_ms - it.value () > 120000) it.remove (); }
+      }
+    }
   }
+}
+
+int StationTracker::pileup (QString const& base_call, qint64 now_ms, qint64 window_ms) const
+{
+  auto it = data_.find (base_call);
+  if (it == data_.end ()) return 0;
+  Behavior const& b = it.value ();
+  int n = 0;
+  for (auto c = b.recent_callers.constBegin (); c != b.recent_callers.constEnd (); ++c) {
+    if (now_ms - c.value () > window_ms) continue;
+    if (c.key () == b.currently_in_qso_with) continue;
+    ++n;
+  }
+  return n;
 }
 
 void StationTracker::note_we_called (QString const& sender_call, qint64 now_ms)

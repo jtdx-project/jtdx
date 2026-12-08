@@ -15,7 +15,30 @@ A personal fork of [JTDX](https://github.com/jtdx-project/jtdx) with extra passi
 - **Cooldown breakthrough** — a station on cooldown that calls *us* directly is taken off cooldown and switched to as top priority.
 - **Region targeting** — Phase-4 filter that demotes basic-priority stations from continents that PSK Reporter says aren't currently hearing us. Sample-size guarded; never blocks new-DXCC/new-call categories.
 - **Busy-with-others handling** — pauses retry counter while target is mid-QSO with a different station instead of burning retries.
-- **Staleness give-up** — bails on a station early if no decode from them in the last 2 TR periods.
+- **Staleness give-up** — bails on a station early after two of its TX slots pass with no decode (three for stations the current goal is hunting).
+
+### Passive goals
+Choose what the unattended bot optimizes for in the menu next to **Passive mode → Passive goal**:
+
+| Goal | Prefers | Calls per station |
+|---|---|---|
+| Balanced | JTDX highlight priority + behavior (old behavior) | configured count |
+| Max QSO rate | loud, recently heard, idle operators with no pileup | count − 1 (min 2) |
+| New DXCC | entities never worked, then new on this band | +4 for targets (max 12) |
+| New regions | new CQ/ITU zones, grids, then distance | +4 for targets |
+| New callsigns | calls never worked on any band | +4 for targets |
+| Long-distance DX | great-circle distance (8000 km+ = target) | +4 for targets |
+
+Novelty is looked up in the logbook directly, so goals work whatever highlight options are enabled. Hover a row in the candidate panel to see why it scored the way it did. All goals still skip stations already worked on this band and mode, and avoid stations that are busy or in a pileup.
+
+### FCC guard and unattended safety (US operators)
+- **License class** (menu → License class (FCC)): blocks any transmission, TUNE included, whose signal falls outside your RTTY/data privileges (47 CFR 97.301/97.305). For 60 m, the signal must sit inside one of the five channels (97.303(h)). Default is *Not enforced*.
+- **Automatic-control rules while passive mode drives TX** (97.221): passive mode never calls CQ, and refuses to transmit on 60 m. On HF outside the 97.221(b) sub-bands it only answers stations (responding to interrogation). On 6 m and up, automatic control is fully allowed.
+- **Safety lock**: Halt Tx (button, Alt+H or a remote UDP halt), the FCC guard, a WSPR guard-band hit, and the unattended limit all lock TX off. Passive mode never re-arms TX while locked; only clicking Enable TX clears the lock.
+- **Unattended limit** (menu → Unattended limit): stops TX after a set time with no keyboard, mouse or remote (UDP) activity.
+- **No keying at startup**: passive mode starts locked unless **Resume passive TX at startup** is checked.
+
+The guard does not check power limits (e.g. 200 W PEP on 30 m), and it cannot tell whether the station you answer is itself under local control. Those remain the control operator's responsibility.
 
 ### Integrations
 - **PSK Reporter self-monitor** — periodic poll of `pskreporter.info` for reception reports of your own callsign. Status box at bottom of main window with TX-success rate (X/N TX heard %), unique RX count, DXCC count, last-spot age, best SNR, continent breakdown. Audible alert if nobody hears you despite recent TX.

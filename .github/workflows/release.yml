@@ -115,6 +115,11 @@ jobs:
           cd build
           mingw32-make -j$(nproc)
 
+      - name: Unit tests (passive-mode logic, FCC guard)
+        run: |
+          cd build
+          ./jtdx_logic_tests.exe
+
       - name: Install (bundle Qt + OpenSSL + Hamlib DLLs)
         run: |
           cd build

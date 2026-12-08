@@ -247,6 +247,8 @@ set (wsjtx_CXXSRCS
   WavelogUploader.cpp
   PSKSelfMonitor.cpp
   StationTracker.cpp
+  FccCompliance.cpp
+  PassiveGoal.cpp
   wsprnet.cpp
   WSPRBandHopping.cpp
   JTDXMessageBox.cpp
@@ -1618,3 +1620,21 @@ configure_file ("${PROJECT_SOURCE_DIR}/CMakeCPackOptions.cmake.in"
 set (CPACK_PROJECT_CONFIG_FILE "${PROJECT_BINARY_DIR}/CMakeCPackOptions.cmake")
 
 include (CPack)
+
+# Unit tests for the passive-mode decision logic (no GUI, no rig needed).
+#   cmake --build . --target jtdx_logic_tests && ./jtdx_logic_tests
+option (JTDX_BUILD_LOGIC_TESTS "Build unit tests for passive-mode logic" ON)
+if (JTDX_BUILD_LOGIC_TESTS)
+  add_executable (jtdx_logic_tests
+    tests/test_passive_logic.cpp
+    FccCompliance.cpp
+    PassiveGoal.cpp
+    StationTracker.cpp
+    Radio.cpp
+    )
+  target_include_directories (jtdx_logic_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries (jtdx_logic_tests Qt5::Core)
+  set_target_properties (jtdx_logic_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+  enable_testing ()
+  add_test (NAME jtdx_logic_tests COMMAND jtdx_logic_tests)
+endif ()

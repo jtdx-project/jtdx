@@ -39,6 +39,8 @@
 #include "JTDXMessageBox.hpp"
 #include "qsohistory.h"
 #include "StationTracker.h"
+#include "PassiveGoal.h"
+#include "FccCompliance.h"
 #include "JTDXDateTime.h"
 
 
@@ -108,6 +110,8 @@ public:
     int color_priority = 0;        // for color-coding (mirrors displaytext priority)
     bool worked_before = false;          // any band/mode
     bool worked_before_band_mode = false;// this band+mode (strike-through trigger)
+    QString wb4_key;                     // band+mode the worked-before flags were computed for
+    QString why;                         // scoring explanation (tooltip)
   };
 
 public slots:
@@ -124,7 +128,13 @@ public slots:
   void readFromStdout();
   void process_Auto();
   // Passive-mode candidate selection helpers
-  int  passive_score_candidate(QString const& call, int prio, int distance_km, QString const& continent);
+  PassiveGoal::Features passive_features(QString const& call, int prio, QString const& grid, QString const& continent);
+  int  passive_retry_budget(QString const& call, int prio, QString const& grid);
+  void switch_passive_band(QString const& band);
+  void note_operator_activity();
+  void engage_tx_lock(QString const& reason);
+  QString pending_tx_message() const;
+  void setup_passive_menus();
   void passive_apply_cooldown(QString const& call, int duration_minutes_base);
   void passive_load_cooldowns();
   void passive_save_cooldowns();
@@ -640,6 +650,18 @@ private:
   bool m_settingsRestoring = false;  // true during readSettings to suppress side effects in toggled handlers
   bool m_programmaticEnableTx;   // true when enableTx_mode() is calling, not user click
   QProcess * m_webServerProcess;
+  // Goal / compliance / unattended-safety state (menu-driven, persisted).
+  PassiveGoal::Goal m_passiveGoal = PassiveGoal::Goal::Balanced;
+  FccCompliance::LicenseClass m_licenseClass = FccCompliance::LicenseClass::NotEnforced;
+  int m_unattendedLimitMin = 0;      // 0 = no limit
+  bool m_resumeTxAtStartup = false;  // re-arm passive TX automatically after launch
+  // Non-empty while TX is locked off by a safety event (Halt pressed,
+  // watchdog, compliance block, unattended limit, startup). Passive mode
+  // never re-enables TX while locked; only the operator clicking Enable TX
+  // clears it.
+  QString m_txLockReason;
+  qint64 m_lastOperatorMs = 0;
+  QString m_complianceWarned;        // last FCC-guard reason shown in a dialog
   bool m_autofilter;
   bool m_houndMode;
   bool m_commonFT8b;
