@@ -675,6 +675,7 @@ private:
   PowerMonitor m_powerMonitor;       // low RF output watch (needs CAT power reading)
   int m_txPeakMw = 0;                // peak reported output during the current TX
   bool m_txPeakIsTune = false;       // current TX includes a TUNE carrier
+  bool m_txPeakOurs = false;         // current rig PTT period includes a JTDX transmission
   QString m_enableTxTip;             // Enable TX tooltip to restore after a lock clears
   int m_rigRetryCount = 0;
   bool m_rigRetryPending = false;    // a passive-mode reconnect is scheduled

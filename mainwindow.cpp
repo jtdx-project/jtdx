@@ -8879,10 +8879,13 @@ void MainWindow::handle_transceiver_update (Transceiver::TransceiverState const&
     // compare it with that band's normal level. On a QRP rig such as the
     // KX2 a sustained drop means SWR fold-back or a sagging battery.
     if (s.ptt ()) {
-      if (!m_rigState.ptt ()) { m_txPeakMw = 0; m_txPeakIsTune = m_tune; m_txPeakStartMs = QDateTime::currentMSecsSinceEpoch (); }
+      if (!m_rigState.ptt ()) { m_txPeakMw = 0; m_txPeakIsTune = m_tune; m_txPeakOurs = false; m_txPeakStartMs = QDateTime::currentMSecsSinceEpoch (); }
       m_txPeakMw = qMax (m_txPeakMw, int (s.power ()));
       if (m_tune) m_txPeakIsTune = true;
+      if (m_transmitting) m_txPeakOurs = true;
     } else if (m_rigState.ptt () && !m_txPeakIsTune
+               // ignore key-ups JTDX did not start (ATU, TUNE or XMIT on the rig)
+               && m_txPeakOurs
                // a TX halted within a few seconds has too few meter readings
                && QDateTime::currentMSecsSinceEpoch () - m_txPeakStartMs >= 4000) {
       QString band = m_config.bands ()->find (m_freqNominal);
