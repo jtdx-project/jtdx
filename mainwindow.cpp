@@ -4059,6 +4059,44 @@ void MainWindow::note_band_cycle(int decodes)
   o.last_ms = now;
 }
 
+void MainWindow::refresh_audio_output_device()
+{
+  // Qt binds an audio output to a Windows device number when the stream is
+  // created, and JTDX reuses that stream for every transmission. When Windows
+  // renumbers its devices (the default device changed, a headset connected),
+  // TX audio silently goes to another device while the rig is still keyed.
+  // Look the configured device up by name every few seconds and rebuild the
+  // stream if it moved.
+  if (m_tci || m_transmitting || g_iptt == 1) return;
+  qint64 now = QDateTime::currentMSecsSinceEpoch();
+  if (now - m_lastAudioCheckMs < 5000) return;
+  m_lastAudioCheckMs = now;
+  QAudioDeviceInfo configured = m_config.audio_output_device ();
+  if (configured.isNull ()) return;
+  QString name = configured.deviceName ();
+  QAudioDeviceInfo fresh;
+  Q_FOREACH (auto const& d, QAudioDeviceInfo::availableDevices (QAudio::AudioOutput)) {
+    if (d.deviceName () == name) { fresh = d; break; }
+  }
+  if (fresh.isNull ()) {
+    if (!m_audioOutputMissing) {
+      m_audioOutputMissing = true;
+      QString msg = tr("TX audio device \"%1\" is not available").arg(name);
+      writeToALLTXT("Audio: " + msg);
+      if (m_passiveMode) engage_tx_lock(msg);
+      else update_autoseq_status(msg);
+    }
+    return;
+  }
+  m_audioOutputMissing = false;
+  if (m_txAudioDevice.isNull ()) m_txAudioDevice = configured;
+  if (fresh == m_txAudioDevice) return;
+  m_txAudioDevice = fresh;
+  writeToALLTXT("Audio: Windows moved \"" + name + "\"; reopened the TX audio stream on it");
+  Q_EMIT initializeAudioOutputStream (fresh, AudioDevice::Mono == m_config.audio_output_channel () ? 1 : 2,
+                                      m_tx_audio_buffer_frames);
+}
+
 void MainWindow::auto_band_tick()
 {
   if (!m_autoBand || !m_rigOk || m_config.rig_name().startsWith("None") || m_currentBand.isEmpty()) return;
@@ -6237,6 +6275,7 @@ void MainWindow::guiUpdate()
         && m_idleMinutes >= m_config.watchdog () && !m_passiveMode) {
       txwatchdog (true);       // switch off Enable Tx button
     }
+    refresh_audio_output_device();
     // Passive mode: re-enable TX after routine programmatic disables (end of
     // QSO, target replied to someone else), never after a safety lock.
     if (m_passiveMode && !m_enableTx && !m_tune && !m_passiveTxUserDisabled && m_txLockReason.isEmpty()

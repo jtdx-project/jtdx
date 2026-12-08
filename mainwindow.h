@@ -140,6 +140,7 @@ public slots:
   bool band_combo_entry(QString const& band, int& index, Frequency& f) const;
   void note_band_cycle(int decodes);
   void auto_band_tick();
+  void refresh_audio_output_device();
   void passive_apply_cooldown(QString const& call, int duration_minutes_base);
   void passive_load_cooldowns();
   void passive_save_cooldowns();
@@ -665,6 +666,9 @@ private:
   qint64 m_bandArrivedMs = 0;        // when we arrived on m_currentBand
   qint64 m_lastAutoBandCheckMs = 0;
   QString m_autoBandWhy;             // last "staying" reason logged
+  QAudioDeviceInfo m_txAudioDevice;  // device the TX audio stream was last built on
+  qint64 m_lastAudioCheckMs = 0;
+  bool m_audioOutputMissing = false;
   FccCompliance::LicenseClass m_licenseClass = FccCompliance::LicenseClass::NotEnforced;
   bool m_resumeTxAtStartup = false;  // re-arm passive TX automatically after launch
   // Non-empty while TX is locked off by a safety event (Halt pressed,
