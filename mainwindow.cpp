@@ -549,7 +549,6 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
   connect (m_messageClient, &MessageClient::replay, this, &MainWindow::replayDecodes);
   connect (m_messageClient, &MessageClient::halt_tx, [this] (bool enableTx_only) {
       if (m_config.accept_udp_requests ()) {
-        note_operator_activity();
         if (m_passiveMode && !enableTx_only) engage_tx_lock(tr("remote Halt Tx"));
         if (enableTx_only) { if (ui->enableTxButton->isChecked ()) ui->enableTxButton->click(); }
 //		else { ui->stopTxButton->click(); }
@@ -564,7 +563,6 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
         // text message, send + empty text means send the current free
         // text message without change, !send + empty text means clear
         // the current free text messageski
-        note_operator_activity();
         txwatchdog (false);
         qDebug () << "Free text UDP message - text:" << text << "send:" << send << "text empty:" << text.isEmpty ();
         if (0 == ui->tabWidget->currentIndex ()) {
@@ -591,7 +589,6 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
 
   connect (m_messageClient, &MessageClient::set_tx_deltafreq, [this] (quint32 tx_delta_frequency) {
     if (m_config.accept_udp_requests ()) {
-        note_operator_activity();
         txwatchdog (false);
         quint32 start_freq=m_wideGraph->nStartFreq();
         quint32 max_freq=m_wideGraph->Fmax();
@@ -601,7 +598,6 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
 
   connect (m_messageClient, &MessageClient::trigger_CQ, [this] (QString const& direction, bool tx_period, bool send) {
     if (m_config.accept_udp_requests ()) {
-        note_operator_activity();
         txwatchdog (false);
         if (0 == ui->tabWidget->currentIndex ()) {
           if (direction != ui->direction1LineEdit->text()) ui->direction1LineEdit->setText(direction);
@@ -974,7 +970,6 @@ MainWindow::MainWindow(bool multiple, QSettings * settings, QSharedMemory *shdme
   // forget which deadbeat stations we just decided to skip (#14).
   passive_load_cooldowns();
   setup_passive_menus();
-  m_lastOperatorMs = QDateTime::currentMSecsSinceEpoch();
   // Never start keying on our own right after launch (crash, reboot, power
   // blip) unless the operator explicitly opted in. Passive mode would
   // otherwise re-arm Enable TX within a second of startup.
@@ -1273,7 +1268,6 @@ void MainWindow::writeSettings()
   m_settings->setValue("EnableTxAtExit", m_enableTx);
   m_settings->setValue("PassiveGoal", PassiveGoal::goal_key(m_passiveGoal));
   m_settings->setValue("LicenseClass", int(m_licenseClass));
-  m_settings->setValue("UnattendedLimitMin", m_unattendedLimitMin);
   m_settings->setValue("ResumeTxAtStartup", m_resumeTxAtStartup);
   m_settings->setValue("AutoFilter",ui->actionAutoFilter->isChecked());
   m_settings->setValue("EnableHoundMode",ui->actionEnable_hound_mode->isChecked());  
@@ -1491,7 +1485,6 @@ void MainWindow::readSettings()
     if (lc < 0 || lc > int(FccCompliance::LicenseClass::Extra)) lc = 0;
     m_licenseClass = FccCompliance::LicenseClass(lc);
   }
-  m_unattendedLimitMin = qMax(0, m_settings->value("UnattendedLimitMin", 0).toInt());
   m_resumeTxAtStartup = m_settings->value("ResumeTxAtStartup", false).toBool();
   ui->actionAutoFilter->setChecked(m_settings->value("AutoFilter",false).toBool());
   ui->actionEnable_hound_mode->setChecked(m_settings->value("EnableHoundMode",false).toBool());
@@ -2302,7 +2295,6 @@ void MainWindow::on_enableTxButton_clicked (bool checked)
     m_passiveTxUserDisabled = !checked;
   }
   if (!m_programmaticEnableTx) {
-    note_operator_activity();
     if (checked && !m_txLockReason.isEmpty()) {
       writeToALLTXT("TX lock cleared by operator (was: " + m_txLockReason + ")");
       m_txLockReason.clear();
@@ -2726,7 +2718,6 @@ bool MainWindow::eventFilter(QObject *object, QEvent *event)  //eventFilter()
     case QEvent::KeyPress:
       // fall through
     case QEvent::MouseButtonPress:
-      note_operator_activity();
       txwatchdog (false);
       break;
 
@@ -3395,7 +3386,6 @@ void MainWindow::on_atuButton_clicked()
       return;
     }
   }
-  note_operator_activity();
   m_atuTunedBands.insert (m_config.bands ()->find (m_freqNominal));
   if(m_config.write_decoded_debug())
     writeToALLTXT("ATU: manual tune triggered from button");
@@ -3920,11 +3910,6 @@ void MainWindow::switch_passive_band(QString const& band)
   if (m_passiveMode) update_candidate_panel();
 }
 
-void MainWindow::note_operator_activity()
-{
-  m_lastOperatorMs = QDateTime::currentMSecsSinceEpoch();
-}
-
 void MainWindow::engage_tx_lock(QString const& reason)
 {
   bool fresh = m_txLockReason.isEmpty();
@@ -3996,24 +3981,6 @@ void MainWindow::setup_passive_menus()
     });
   }
 
-  QMenu * limitMenu = new QMenu(tr("Unattended limit"), this);
-  QActionGroup * limits = new QActionGroup(limitMenu);
-  struct L { QString label; int minutes; };
-  QList<L> opts = {{tr("Off"), 0}, {tr("30 minutes"), 30}, {tr("1 hour"), 60}, {tr("2 hours"), 120},
-                   {tr("4 hours"), 240}, {tr("8 hours"), 480}, {tr("12 hours"), 720}, {tr("24 hours"), 1440}};
-  for (auto const& o : opts) {
-    QAction * a = limitMenu->addAction(o.label);
-    a->setCheckable(true);
-    a->setChecked(o.minutes == m_unattendedLimitMin);
-    limits->addAction(a);
-    int mins = o.minutes;
-    connect(a, &QAction::triggered, this, [this, mins]() {
-      m_unattendedLimitMin = mins;
-      note_operator_activity();
-      writeToALLTXT(QString("Unattended limit set to %1 min").arg(mins));
-    });
-  }
-  limitMenu->setToolTip(tr("Stop TX after this long with no keyboard, mouse or remote (UDP) activity."));
 
   QAction * resume = new QAction(tr("Resume passive TX at startup"), this);
   resume->setCheckable(true);
@@ -4026,7 +3993,6 @@ void MainWindow::setup_passive_menus()
   if (idx >= 0 && idx + 1 < acts.size()) anchor = acts.at(idx + 1);
   parent->insertMenu(anchor, goalMenu);
   parent->insertMenu(anchor, licMenu);
-  parent->insertMenu(anchor, limitMenu);
   parent->insertAction(anchor, resume);
 }
 
@@ -6158,12 +6124,6 @@ void MainWindow::guiUpdate()
     if (m_config.watchdog() && !m_transmitting && !m_mode.startsWith ("WSPR")
         && m_idleMinutes >= m_config.watchdog () && !m_passiveMode) {
       txwatchdog (true);       // switch off Enable Tx button
-    }
-    // Unattended limit: no keyboard/mouse/remote activity from the operator
-    // for too long. Let the current transmission finish, then stop.
-    if (m_passiveMode && m_unattendedLimitMin > 0 && m_enableTx && m_txLockReason.isEmpty()
-        && QDateTime::currentMSecsSinceEpoch() - m_lastOperatorMs > qint64(m_unattendedLimitMin) * 60000) {
-      engage_tx_lock(tr("unattended limit (%1 min) reached").arg(m_unattendedLimitMin));
     }
     // Passive mode: re-enable TX after routine programmatic disables (end of
     // QSO, target replied to someone else), never after a safety lock.
@@ -8572,7 +8532,6 @@ void MainWindow::on_stopTxButton_clicked()                    //Stop Tx
   // passive mode doesn't re-arm it a second later.
   bool operatorHalt = !m_haltTxWritten;
   if (operatorHalt) {
-    note_operator_activity();
     if (m_passiveMode) engage_tx_lock(tr("Halt Tx pressed"));
   }
   if (m_transmitting || m_tune) m_addtx = -1;

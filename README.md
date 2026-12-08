@@ -34,8 +34,7 @@ Novelty is looked up in the logbook directly, so goals work whatever highlight o
 ### FCC guard and unattended safety (US operators)
 - **License class** (menu → License class (FCC)): blocks any transmission, TUNE included, whose signal falls outside your RTTY/data privileges (47 CFR 97.301/97.305). For 60 m, the signal must sit inside one of the five channels (97.303(h)). Default is *Not enforced*.
 - **Automatic-control rules while passive mode drives TX** (97.221): passive mode never calls CQ, and refuses to transmit on 60 m. On HF outside the 97.221(b) sub-bands it only answers stations (responding to interrogation). On 6 m and up, automatic control is fully allowed.
-- **Safety lock**: Halt Tx (button, Alt+H or a remote UDP halt), the FCC guard, a WSPR guard-band hit, and the unattended limit all lock TX off. Passive mode never re-arms TX while locked; only clicking Enable TX clears the lock.
-- **Unattended limit** (menu → Unattended limit): stops TX after a set time with no keyboard, mouse or remote (UDP) activity.
+- **Safety lock**: Halt Tx (button, Alt+H or a remote UDP halt), the FCC guard, a WSPR guard-band hit, and low RF output all lock TX off. Passive mode never re-arms TX while locked; only clicking Enable TX clears the lock.
 - **No keying at startup**: passive mode starts locked unless **Resume passive TX at startup** is checked.
 
 The guard does not check power limits (e.g. 200 W PEP on 30 m), and it cannot tell whether the station you answer is itself under local control. Those remain the control operator's responsibility.

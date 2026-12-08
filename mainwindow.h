@@ -132,7 +132,6 @@ public slots:
   PassiveGoal::Features passive_features(QString const& call, int prio, QString const& grid, QString const& continent);
   int  passive_retry_budget(QString const& call, int prio, QString const& grid);
   void switch_passive_band(QString const& band);
-  void note_operator_activity();
   void engage_tx_lock(QString const& reason);
   QString pending_tx_message() const;
   void setup_passive_menus();
@@ -654,14 +653,12 @@ private:
   // Goal / compliance / unattended-safety state (menu-driven, persisted).
   PassiveGoal::Goal m_passiveGoal = PassiveGoal::Goal::Balanced;
   FccCompliance::LicenseClass m_licenseClass = FccCompliance::LicenseClass::NotEnforced;
-  int m_unattendedLimitMin = 0;      // 0 = no limit
   bool m_resumeTxAtStartup = false;  // re-arm passive TX automatically after launch
   // Non-empty while TX is locked off by a safety event (Halt pressed,
-  // watchdog, compliance block, unattended limit, startup). Passive mode
+  // watchdog, compliance block, low output, startup). Passive mode
   // never re-enables TX while locked; only the operator clicking Enable TX
   // clears it.
   QString m_txLockReason;
-  qint64 m_lastOperatorMs = 0;
   PowerMonitor m_powerMonitor;       // low RF output watch (needs CAT power reading)
   int m_txPeakMw = 0;                // peak reported output during the current TX
   bool m_txPeakIsTune = false;       // current TX includes a TUNE carrier
