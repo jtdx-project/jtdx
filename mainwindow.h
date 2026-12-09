@@ -667,6 +667,7 @@ private:
   qint64 m_bandArrivedMs = 0;        // when we arrived on m_currentBand
   QSet<QString> m_queueLogged;      // candidate queue as last written to ALL.TXT
   QString m_queueLoggedBand;
+  QString m_triesLoggedCall;
   bool m_atuQsyActive {false};     // rig is briefly on the ATU tune frequency
   bool m_decodeMixedBand {false};  // current decode cycle started before the last band change
   qint64 m_lastAutoBandCheckMs = 0;

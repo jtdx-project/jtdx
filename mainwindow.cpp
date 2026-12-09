@@ -4768,6 +4768,19 @@ void MainWindow::process_Auto()
     // Passive mode: the goal decides how many calls this station is worth.
     int passiveBudget = m_config.nAnswerCQCounter();
     if (m_passiveMode && !hisCall.isEmpty()) passiveBudget = passive_retry_budget(hisCall, prio, grid);
+    // Keep the panel's "try n/m" current. The retry branch below is entered
+    // only once the budget is used up, so it never advanced the count.
+    if (m_passiveMode && !hisCall.isEmpty()
+        && (m_status == QsoHistory::RCQ || m_status == QsoHistory::SCALL || m_status == QsoHistory::SREPORT)) {
+      int attempt = qBound(1, count + 1, qMax(1, passiveBudget));
+      if (attempt != m_currentTryCount || passiveBudget != m_currentMaxRetries || hisCall != m_triesLoggedCall) {
+        if (count > 0 && count < passiveBudget)
+          writeToALLTXT(QString("Passive mode: %1 try %2/%3 (no answer yet)").arg(hisCall).arg(attempt).arg(passiveBudget));
+        m_triesLoggedCall = hisCall;
+      }
+      m_currentTryCount = attempt;
+      m_currentMaxRetries = passiveBudget;
+    }
     if(m_config.write_decoded_debug()) {
       QString StrDirection = "";
       if(m_status == QsoHistory::FIN) StrDirection = " auto sequence is finished;";
