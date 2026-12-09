@@ -182,13 +182,33 @@ QString decide_hop (QString const& current, QList<BandScore> const& scores,
   if (busy) { say ("QSO in progress"); return {}; }
   if (scores.isEmpty ()) { say ("no bands selected"); return {}; }
 
+  // A band we measured in the last two hours as no busier than this one is
+  // not worth a hop, whatever the time-of-day prediction says. Without this
+  // the planner rotated between dead bands all night.
+  bool measured_here = here.cycles >= 4;
+  auto known_worse = [&] (BandScore const& s) {
+    return measured_here && s.band != current && s.observed >= 0.
+        && s.observed * 25. <= here.avg_decodes;
+  };
   BandScore const* best = nullptr;
   BandScore const* cur = nullptr;
+  BandScore const* skipped = nullptr;
   for (auto const& s : scores) {
     if (s.band == current) cur = &s;
+    if (known_worse (s)) {
+      if (!skipped || s.score > skipped->score) skipped = &s;
+      continue;
+    }
     if (!best || s.score > best->score) best = &s;
   }
-  if (!best || best->band == current) { say ("current band is the best choice"); return {}; }
+  if (!best || best->band == current) {
+    if (skipped && (!cur || skipped->score > cur->score))
+      say (QString ("%1 was no busier (%2 decodes/cycle) when last heard")
+           .arg (skipped->band).arg (skipped->observed * 25., 0, 'f', 1));
+    else
+      say ("current band is the best choice");
+    return {};
+  }
 
   bool dead = here.cycles >= 4 && here.avg_decodes < policy.dead_decodes;
   if (dead && minutes_here >= policy.dead_band_min) {

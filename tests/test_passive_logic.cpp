@@ -336,6 +336,19 @@ static void test_band_planner ()
   CHECK (decide_hop ("20m", sc, 20, false, busy_here, pol, &why).isEmpty ());     // within margin
   CHECK (decide_hop ("20m", {}, 20, false, busy_here, pol, &why).isEmpty ());
 
+  // A band measured recently as no busier than this one is not a target
+  // (night of 2026-12-09: 40 m at 1.8/cycle left for 80 m last seen at 0.7).
+  QList<BandScore> nsc;
+  BandScore n40; n40.band = "40m"; n40.score = 0.36; n40.observed = 1.8 / 25.; nsc << n40;
+  BandScore n80; n80.band = "80m"; n80.score = 0.88; n80.observed = 0.7 / 25.; nsc << n80;
+  Observed weak40; weak40.cycles = 20; weak40.avg_decodes = 1.8;
+  CHECK (decide_hop ("40m", nsc, 30, false, weak40, pol, &why).isEmpty ());     // 80 m was worse
+  CHECK (why.contains ("80m"));
+  nsc[1].observed = 6. / 25.;
+  CHECK (decide_hop ("40m", nsc, 30, false, weak40, pol, &why) == "80m");       // 80 m was busier
+  nsc[1].observed = -1.;
+  CHECK (decide_hop ("40m", nsc, 30, false, weak40, pol, &why) == "80m");       // 80 m unmeasured
+
   // NOAA parsers (formats as served in December 2026, plus the older Kp array form).
   double sfi = 0, kp = -1;
   CHECK (parse_f107 (R"([{"time_tag":"2026-12-08T17:00:00","frequency":2800,"flux":121.0},
