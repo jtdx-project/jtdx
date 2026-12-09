@@ -2592,6 +2592,9 @@ void MainWindow::displayDialFrequency ()
     m_wideGraph->setRxBand (band_name);
   }
   m_lastBand = band_name;
+  // The band JTDX starts on never goes through the change branch above, so
+  // record it here too; auto band switching needs to know where it is.
+  if (!band_name.isEmpty()) switch_passive_band(band_name);
   // search working frequencies for one we are within 10kHz of (1 Mhz of on VHF and up)
   bool valid {false};
   quint64 min_offset {99999999};
@@ -4034,14 +4037,24 @@ void MainWindow::setup_passive_menus()
 
 bool MainWindow::band_combo_entry(QString const& band, int& index, Frequency& f) const
 {
+  // Prefer the band's default frequency for the current mode (7.074 MHz for
+  // FT8 on 40 m), then any entry for the mode, then any entry in the band.
+  // Taking the first match picked 7.056 MHz, where hardly anyone operates.
   auto const& frequencies = m_config.frequencies ();
+  auto const mode = Modes::value (m_mode);
+  int best = -1, bestRank = -1;
+  Frequency bestF = 0;
   for (int i = 0; i < ui->bandComboBox->count (); ++i) {
     auto src = frequencies->mapToSource (frequencies->index (i, FrequencyList_v2::frequency_column));
     if (!src.isValid ()) continue;
-    Frequency fr = frequencies->frequency_list ()[src.row ()].frequency_;
-    if (m_config.bands ()->find (fr) == band) { index = i; f = fr; return true; }
+    auto const& item = frequencies->frequency_list ()[src.row ()];
+    if (m_config.bands ()->find (item.frequency_) != band) continue;
+    int rank = item.mode_ == mode ? (item.default_ ? 2 : 1) : 0;
+    if (rank > bestRank) { bestRank = rank; best = i; bestF = item.frequency_; }
   }
-  return false;
+  if (best < 0) return false;
+  index = best; f = bestF;
+  return true;
 }
 
 void MainWindow::note_band_cycle(int decodes)
