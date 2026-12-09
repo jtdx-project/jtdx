@@ -664,6 +664,8 @@ private:
   SolarFeed * m_solarFeed = nullptr;
   QHash<QString, BandPlanner::Observed> m_bandObserved;  // per band, this session
   qint64 m_bandArrivedMs = 0;        // when we arrived on m_currentBand
+  bool m_atuQsyActive {false};     // rig is briefly on the ATU tune frequency
+  bool m_decodeMixedBand {false};  // current decode cycle started before the last band change
   qint64 m_lastAutoBandCheckMs = 0;
   QString m_autoBandWhy;             // last "staying" reason logged
   QAudioDeviceInfo m_txAudioDevice;  // device the TX audio stream was last built on

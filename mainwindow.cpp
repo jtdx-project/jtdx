@@ -2594,7 +2594,10 @@ void MainWindow::displayDialFrequency ()
   m_lastBand = band_name;
   // The band JTDX starts on never goes through the change branch above, so
   // record it here too; auto band switching needs to know where it is.
-  if (!band_name.isEmpty()) switch_passive_band(band_name);
+  // Only while it is still unknown: during a band change the rig reports the
+  // old frequency for a moment, and switching back would restore the old
+  // band's candidates.
+  if (!band_name.isEmpty() && m_currentBand.isEmpty()) switch_passive_band(band_name);
   // search working frequencies for one we are within 10kHz of (1 Mhz of on VHF and up)
   bool valid {false};
   quint64 min_offset {99999999};
@@ -3695,6 +3698,13 @@ void MainWindow::decode()                                       //decode()
   if(m_diskData && !m_mode.startsWith("FT")) dec_data.params.nutc=dec_data.params.nutc/100;
   if(dec_data.params.newdat==1) {
     m_msDecStarted=m_jtdxtime->currentMSecsSinceEpoch2();
+    {
+      // A cycle that began before the last band change holds audio from the
+      // old band: its stations must not become candidates on the new one.
+      qint64 periodms = qint64(m_TRperiod * 1000.);
+      qint64 periodStart = periodms > 0 ? ((qint64(m_msDecStarted) - 2000) / periodms) * periodms : 0;
+      m_decodeMixedBand = m_passiveMode && m_bandArrivedMs > 0 && periodStart < m_bandArrivedMs;
+    }
     if(!m_mode.startsWith("FT")) {
       qint64 ms = m_msDecStarted % 86400000;
       int imin=ms/60000;
@@ -4248,6 +4258,7 @@ void MainWindow::passive_load_cooldowns()
 void MainWindow::note_passive_candidate(QString const& call, int prio, int score,
                                         QString const& continent, QString const& country)
 {
+  if (m_decodeMixedBand) return;  // decoded audio is from the previous band
   QString base = Radio::base_callsign(call);
   if (base.length() < 3) return;
   PassiveCandidate &c = m_passiveCandidates[base];
@@ -5298,6 +5309,12 @@ void MainWindow::readFromStdout()                             //readFromStdout
       int indxncand=t.indexOf("<ncand>")+7; m_ncand=t.mid(indxncand,5).toInt();
       int indxdt=t.indexOf("<avexdt>")+8; QString avexdt = t.mid(indxdt,6).trimmed();
 //  printf("%s(%0.1f) Timing decode stop, %d candidates\n",m_jtdxtime->currentDateTimeUtc2().toString("hh:mm:ss.zzz").toStdString().c_str(),m_jtdxtime->GetOffset(),m_ncand);
+      if (m_decodeMixedBand) {
+        // Forget what this cycle put in the QSO history: those stations were
+        // heard on the band we just left.
+        m_qsoHistory.init();
+        writeToALLTXT("Passive mode: ignoring decodes from the previous band");
+      }
       if (m_autoseq && !m_processAuto_done && !m_manualDecode) { m_processAuto_done = true; process_Auto(); }
       m_okToPost=true;
       m_RxLog=0;
@@ -5907,6 +5924,10 @@ void MainWindow::guiUpdate()
         }
       }
     }
+
+    // While the rig is away on the ATU tune frequency, hold TX: the dial is
+    // not where the message would be sent.
+    if (m_atuQsyActive && m_bTxTime && !m_tune) m_bTxTime = false;
 
     // FCC Part 97 guard: license privileges always (when a class is set);
     // automatic-control rules (97.221) whenever passive mode is driving TX.
@@ -8375,6 +8396,7 @@ void MainWindow::band_changed (Frequency f)
       // session is enough; repeated tunes only add carriers on the air.
       QString bandKey = m_config.bands ()->find (f);
       QString why;
+      qint64 tuneAt = f;
       if (m_atuTunedBands.contains (bandKey)) {
         why = tr("already tuned on %1 this session").arg(bandKey);
       } else if (m_passiveMode && !m_txLockReason.isEmpty()) {
@@ -8384,13 +8406,38 @@ void MainWindow::band_changed (Frequency f)
         // control (passive mode) it is not a response to anyone, so it is
         // only allowed where 97.221(b) permits full automatic control.
         auto r = FccCompliance::check_transmission (f, 0, m_modeTx, true, m_passiveMode, false, m_licenseClass);
-        if (!r.allowed) why = r.reason;
+        if (!r.allowed && m_passiveMode) {
+          // Tune where 97.221(b) allows an unattended carrier instead: the
+          // match carries over to the FT8 frequency a few tens of kHz away.
+          tuneAt = FccCompliance::auto_control_tune_frequency (f, m_licenseClass);
+          if (!tuneAt) why = r.reason;
+        } else if (!r.allowed) {
+          why = r.reason;
+        }
       }
+      if (why.isEmpty() && tuneAt && tuneAt != f && m_atuQsyActive) why = tr("a tune is already in progress");
       if (why.isEmpty()) {
         m_atuTunedBands.insert (bandKey);
-        if(m_config.write_decoded_debug())
-          writeToALLTXT("ATU: triggering rig tune cycle on band change to " + bandKey);
-        m_config.transceiver_tune_atu ();
+        if (tuneAt && tuneAt != f) {
+          writeToALLTXT(QString("ATU: tuning on %1 MHz (97.221(b) segment), then back to %2 MHz")
+                        .arg(tuneAt / 1e6, 0, 'f', 4).arg(f / 1e6, 0, 'f', 4));
+          m_atuQsyActive = true;
+          Q_EMIT m_config.transceiver_frequency (tuneAt);
+          QTimer::singleShot (1500, this, [this] { m_config.transceiver_tune_atu (); });
+          QTimer::singleShot (10000, this, [this, f] {
+            m_atuQsyActive = false;
+            if (m_config.bands ()->find (m_freqNominal) != m_config.bands ()->find (f)) return;  // band changed meanwhile
+            m_freqNominal = f;
+            m_freqTxNominal = f;
+            Q_EMIT m_config.transceiver_frequency (f);
+            setRig ();
+            writeToALLTXT(QString("ATU: back on %1 MHz").arg(f / 1e6, 0, 'f', 4));
+          });
+        } else {
+          if(m_config.write_decoded_debug())
+            writeToALLTXT("ATU: triggering rig tune cycle on band change to " + bandKey);
+          m_config.transceiver_tune_atu ();
+        }
       } else {
         writeToALLTXT("ATU: band-change tune skipped: " + why);
       }
