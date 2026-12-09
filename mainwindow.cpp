@@ -4319,6 +4319,56 @@ void MainWindow::restore_candidates_for_band(QString const& band)
   m_passiveCooldownStrikes = m_perBandCooldownStrikes.value(band);
 }
 
+// Write each change to the candidate queue to ALL.TXT: who joined or left and
+// why, then the queue as it now stands. Only changes are logged, so a quiet
+// queue writes nothing.
+void MainWindow::log_queue_changes(QList<PassiveCandidate> const& rows, QStringList const& expired, qint64 now)
+{
+  if (!m_passiveMode) return;
+  QStringList order;
+  QSet<QString> shown;
+  for (PassiveCandidate const& c : rows) { order << c.call; shown.insert(c.call); }
+  if (shown == m_queueLogged) return;
+  QString const band = m_config.bands()->find(m_freqNominal);
+  bool const bandSwitch = band != m_queueLoggedBand;
+  QStringList changes;
+  if (bandSwitch && !m_queueLoggedBand.isEmpty()) {
+    changes << QString("band %1 -> %2, list replaced").arg(m_queueLoggedBand, band);
+  } else {
+    for (QString const& k : m_queueLogged) {
+      if (shown.contains(k)) continue;
+      QString why;
+      if (expired.contains(k)) why = "not heard for 5 min";
+      else if (m_passiveCandidates.contains(k) && m_passiveCandidates[k].worked_before_band_mode) why = "worked before on this band";
+      else if (!m_passiveCandidates.contains(k)) why = "removed";
+      else why = "hidden";
+      changes << QString("-%1 (%2)").arg(k, why);
+    }
+    for (PassiveCandidate const& c : rows) {
+      if (m_queueLogged.contains(c.call)) continue;
+      QString why = c.manual_pin ? "pinned"
+                  : c.cooldown_until_ms > now ? "on cooldown"
+                  : c.last_heard_ms > 0 ? QString("heard %1s ago").arg((now - c.last_heard_ms) / 1000)
+                  : "new";
+      changes << QString("+%1 (%2)").arg(c.call, why);
+    }
+  }
+  QStringList state;
+  for (PassiveCandidate const& c : rows) {
+    QString tag;
+    if (c.currently_calling) tag = "calling";
+    else if (c.cooldown_until_ms > now) tag = QString("cooldown %1s").arg((c.cooldown_until_ms - now) / 1000);
+    else if (c.busy_with_other) tag = "busy";
+    else if (c.manual_pin) tag = "pinned";
+    state << (tag.isEmpty() ? QString("%1:%2").arg(c.call).arg(c.score)
+                            : QString("%1:%2[%3]").arg(c.call).arg(c.score).arg(tag));
+  }
+  writeToALLTXT(QString("Queue: %1 | now %2: %3").arg(changes.join(", ")).arg(rows.size())
+                .arg(state.isEmpty() ? QString("empty") : state.join(" ")));
+  m_queueLogged = shown;
+  m_queueLoggedBand = band;
+}
+
 void MainWindow::update_candidate_panel()
 {
   if (!ui->candidateTable) return;
@@ -4370,6 +4420,9 @@ void MainWindow::update_candidate_panel()
     PassiveCandidate const& c = it.value();
     if (c.manual_pin) continue;
     if (c.cooldown_until_ms > now) continue;
+    // The station being called stays until the call ends: removing it here
+    // made it flicker, because each decode cycle added it back.
+    if (!hisBase.isEmpty() && it.key() == hisBase) continue;
     if (c.last_heard_ms > 0 && c.last_heard_ms < decay_cutoff) expired << it.key();
   }
   for (QString const& k : expired) m_passiveCandidates.remove(k);
@@ -4397,6 +4450,7 @@ void MainWindow::update_candidate_panel()
     if (!c.manual_pin && c.worked_before_band_mode) continue;
     rows.append(c);
   }
+  log_queue_changes(rows, expired, now);
   // Stable, deterministic sort: any two candidates with equal score must
   // not swap positions each render — otherwise rows visibly flash as
   // their position bounces. Tie-break by call-letters then last-heard.
@@ -5481,9 +5535,11 @@ void MainWindow::readFromStdout()                             //readFromStdout
         // Edge case #15: a station that's CQing while on our cooldown list
         // is back on the air and active. Remove them so they're eligible.
         if (isCq && m_passiveCooldown.contains(Radio::base_callsign(deCall))) {
+          // Keep the strike count: a station that did not hear us last time
+          // still gets a longer cooldown if it ignores us again.
           m_passiveCooldown.remove(Radio::base_callsign(deCall));
-          m_passiveCooldownStrikes.remove(Radio::base_callsign(deCall));
-          writeToALLTXT("Cooldown lifted: " + deCall + " is CQing again");
+          writeToALLTXT(QString("Cooldown lifted: %1 is CQing again (strikes kept: %2)")
+                        .arg(deCall).arg(m_passiveCooldownStrikes.value(Radio::base_callsign(deCall), 0)));
         }
       }
       // Cooldown breakthrough: if a station on cooldown is calling us directly,
