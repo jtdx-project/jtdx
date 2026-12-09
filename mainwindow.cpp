@@ -2592,6 +2592,9 @@ void MainWindow::displayDialFrequency ()
     m_wideGraph->setRxBand (band_name);
   }
   m_lastBand = band_name;
+  // The band JTDX starts on never goes through the change branch above, so
+  // record it here too; auto band switching needs to know where it is.
+  if (!band_name.isEmpty()) switch_passive_band(band_name);
   // search working frequencies for one we are within 10kHz of (1 Mhz of on VHF and up)
   bool valid {false};
   quint64 min_offset {99999999};
