@@ -3,6 +3,9 @@
 
 #include "HamlibTransceiver.hpp"
 
+// Hamlib exports its port writer but does not install the header (iofunc.h).
+extern "C" int write_block (hamlib_port_t * p, unsigned char const * txbuffer, size_t count);
+
 #include <cstring>
 #include <cmath>
 #ifdef _WIN32
@@ -1425,36 +1428,17 @@ void HamlibTransceiver::tune_atu () noexcept
         }
       qDebug () << "HamlibTransceiver::tune_atu: rig_set_func failed rc=" << rc << ", trying raw SWT20; fallback";
     }
-  size_t len = strlen (cmd);
-  int fd = rig_->state.rigport.fd;
-  if (fd < 0)
+  // Send through Hamlib's own port I/O. On Windows Hamlib's serial "fd" is
+  // not a C runtime descriptor, so writing to it with _get_osfhandle/WriteFile
+  // never reached the rig. This slot runs on the rig thread, so it cannot
+  // interleave with a poll.
+  int rc = write_block (&rig_->state.rigport, reinterpret_cast<unsigned char const *> (cmd), strlen (cmd));
+  if (rc != RIG_OK)
     {
-      qWarning () << "HamlibTransceiver::tune_atu: no serial fd available";
+      qWarning () << "HamlibTransceiver::tune_atu: write_block failed rc=" << rc;
       return;
     }
-#ifdef _WIN32
-  HANDLE h = reinterpret_cast<HANDLE> (_get_osfhandle (fd));
-  if (h == INVALID_HANDLE_VALUE)
-    {
-      qWarning () << "HamlibTransceiver::tune_atu: invalid HANDLE";
-      return;
-    }
-  DWORD written = 0;
-  if (!WriteFile (h, cmd, static_cast<DWORD> (len), &written, nullptr))
-    {
-      qWarning () << "HamlibTransceiver::tune_atu: WriteFile failed, err=" << GetLastError ();
-      return;
-    }
-  FlushFileBuffers (h);
-#else
-  ssize_t n = ::write (fd, cmd, len);
-  if (n < 0)
-    {
-      qWarning () << "HamlibTransceiver::tune_atu: write failed";
-      return;
-    }
-#endif
-  qDebug () << "HamlibTransceiver::tune_atu:" << cmd << "sent via raw write (" << mfg << model << ")";
+  qDebug () << "HamlibTransceiver::tune_atu:" << cmd << "sent (" << mfg << model << ")";
 }
 
 void HamlibTransceiver::set_conf (char const * item, char const * value)

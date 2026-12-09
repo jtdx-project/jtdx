@@ -8424,8 +8424,12 @@ void MainWindow::band_changed (Frequency f)
           m_atuQsyActive = true;
           Q_EMIT m_config.transceiver_frequency (tuneAt);
           QTimer::singleShot (1500, this, [this] { m_config.transceiver_tune_atu (); });
-          QTimer::singleShot (10000, this, [this, f] {
+          // A first tune on a band takes about 10 s on the KX2 (measured
+          // 10.4 s); changing frequency mid-tune leaves the carrier keyed.
+          QTimer::singleShot (25000, this, [this, f] {
             m_atuQsyActive = false;
+            if (!m_transmitting && g_iptt == 0)
+              Q_EMIT m_config.transceiver_ptt (false);  // make sure the tune carrier is off
             if (m_config.bands ()->find (m_freqNominal) != m_config.bands ()->find (f)) return;  // band changed meanwhile
             m_freqNominal = f;
             m_freqTxNominal = f;
