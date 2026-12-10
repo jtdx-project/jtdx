@@ -684,6 +684,7 @@ private:
   QString m_txLockReason;
   PowerMonitor m_powerMonitor;       // low RF output watch (needs CAT power reading)
   int m_txPeakMw = 0;                // peak reported output during the current TX
+  int m_txPeakSwr {0};      // highest SWR (x100) the rig reported during this TX
   bool m_txPeakIsTune = false;       // current TX includes a TUNE carrier
   bool m_txPeakOurs = false;         // current rig PTT period includes a JTDX transmission
   QString m_enableTxTip;             // Enable TX tooltip to restore after a lock clears
