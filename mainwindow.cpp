@@ -4397,6 +4397,10 @@ void MainWindow::update_candidate_panel()
   // note_passive_candidate and would otherwise flicker (stub added each render,
   // removed on next decode trigger).
   for (auto it = m_passiveCooldown.constBegin(); it != m_passiveCooldown.constEnd(); ++it) {
+    // Expired entries are purged only when process_Auto searches for CQs,
+    // which can be minutes away during a call. A stub for one would be
+    // added here and expired again below on every render (once a second).
+    if (it.value() <= now) continue;
     if (!m_passiveCandidates.contains(it.key())) {
       QString cn;
       bool b4 = false, b4bm = false;
@@ -9073,8 +9077,9 @@ void MainWindow::handle_transceiver_update (Transceiver::TransceiverState const&
     // compare it with that band's normal level. On a QRP rig such as the
     // KX2 a sustained drop means SWR fold-back or a sagging battery.
     if (s.ptt ()) {
-      if (!m_rigState.ptt ()) { m_txPeakMw = 0; m_txPeakIsTune = m_tune; m_txPeakOurs = false; m_txPeakStartMs = QDateTime::currentMSecsSinceEpoch (); }
+      if (!m_rigState.ptt ()) { m_txPeakMw = 0; m_txPeakSwr = 0; m_txPeakIsTune = m_tune; m_txPeakOurs = false; m_txPeakStartMs = QDateTime::currentMSecsSinceEpoch (); }
       m_txPeakMw = qMax (m_txPeakMw, int (s.power ()));
+      m_txPeakSwr = qMax (m_txPeakSwr, int (s.swr ()));
       if (m_tune) m_txPeakIsTune = true;
       if (m_transmitting) m_txPeakOurs = true;
     } else if (m_rigState.ptt () && !m_txPeakIsTune
@@ -9084,6 +9089,11 @@ void MainWindow::handle_transceiver_update (Transceiver::TransceiverState const&
                && QDateTime::currentMSecsSinceEpoch () - m_txPeakStartMs >= 4000) {
       QString band = m_config.bands ()->find (m_freqNominal);
       double base = m_powerMonitor.baseline_mw (band);
+      // One line per transmission, so output and SWR can be checked from the log.
+      writeToALLTXT(QString("TX power: %1 peak %2 W, SWR %3 (normal %4 W)")
+                    .arg (band).arg (m_txPeakMw / 1000., 0, 'f', 1)
+                    .arg (m_txPeakSwr > 0 ? QString::number (m_txPeakSwr / 100., 'f', 2) : QString ("?"))
+                    .arg (base > 0 ? QString::number (base / 1000., 'f', 1) : QString ("?")));
       auto v = m_powerMonitor.end_tx (band, m_txPeakMw);
       if (v == PowerMonitor::Verdict::Low || v == PowerMonitor::Verdict::Tripped) {
         QString why = tr("low RF output on %1: %2 W vs %3 W normal - check antenna/SWR or battery")
