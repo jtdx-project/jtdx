@@ -148,6 +148,7 @@ public slots:
   void refresh_wavelog_credentials();
   void styleEnableTxButton();
   void update_candidate_panel();
+  void log_queue_changes(QList<PassiveCandidate> const& rows, QStringList const& expired, qint64 now);
   void save_candidates_for_band(QString const& band);
   void restore_candidates_for_band(QString const& band);
   void note_passive_candidate(QString const& call, int prio, int score,
@@ -664,6 +665,11 @@ private:
   SolarFeed * m_solarFeed = nullptr;
   QHash<QString, BandPlanner::Observed> m_bandObserved;  // per band, this session
   qint64 m_bandArrivedMs = 0;        // when we arrived on m_currentBand
+  QSet<QString> m_queueLogged;      // candidate queue as last written to ALL.TXT
+  QString m_queueLoggedBand;
+  QString m_triesLoggedCall;
+  bool m_atuQsyActive {false};     // rig is briefly on the ATU tune frequency
+  bool m_decodeMixedBand {false};  // current decode cycle started before the last band change
   qint64 m_lastAutoBandCheckMs = 0;
   QString m_autoBandWhy;             // last "staying" reason logged
   QAudioDeviceInfo m_txAudioDevice;  // device the TX audio stream was last built on

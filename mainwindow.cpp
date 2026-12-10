@@ -2594,7 +2594,10 @@ void MainWindow::displayDialFrequency ()
   m_lastBand = band_name;
   // The band JTDX starts on never goes through the change branch above, so
   // record it here too; auto band switching needs to know where it is.
-  if (!band_name.isEmpty()) switch_passive_band(band_name);
+  // Only while it is still unknown: during a band change the rig reports the
+  // old frequency for a moment, and switching back would restore the old
+  // band's candidates.
+  if (!band_name.isEmpty() && m_currentBand.isEmpty()) switch_passive_band(band_name);
   // search working frequencies for one we are within 10kHz of (1 Mhz of on VHF and up)
   bool valid {false};
   quint64 min_offset {99999999};
@@ -3695,6 +3698,13 @@ void MainWindow::decode()                                       //decode()
   if(m_diskData && !m_mode.startsWith("FT")) dec_data.params.nutc=dec_data.params.nutc/100;
   if(dec_data.params.newdat==1) {
     m_msDecStarted=m_jtdxtime->currentMSecsSinceEpoch2();
+    {
+      // A cycle that began before the last band change holds audio from the
+      // old band: its stations must not become candidates on the new one.
+      qint64 periodms = qint64(m_TRperiod * 1000.);
+      qint64 periodStart = periodms > 0 ? ((qint64(m_msDecStarted) - 2000) / periodms) * periodms : 0;
+      m_decodeMixedBand = m_passiveMode && m_bandArrivedMs > 0 && periodStart < m_bandArrivedMs;
+    }
     if(!m_mode.startsWith("FT")) {
       qint64 ms = m_msDecStarted % 86400000;
       int imin=ms/60000;
@@ -4248,6 +4258,7 @@ void MainWindow::passive_load_cooldowns()
 void MainWindow::note_passive_candidate(QString const& call, int prio, int score,
                                         QString const& continent, QString const& country)
 {
+  if (m_decodeMixedBand) return;  // decoded audio is from the previous band
   QString base = Radio::base_callsign(call);
   if (base.length() < 3) return;
   PassiveCandidate &c = m_passiveCandidates[base];
@@ -4308,6 +4319,56 @@ void MainWindow::restore_candidates_for_band(QString const& band)
   m_passiveCooldownStrikes = m_perBandCooldownStrikes.value(band);
 }
 
+// Write each change to the candidate queue to ALL.TXT: who joined or left and
+// why, then the queue as it now stands. Only changes are logged, so a quiet
+// queue writes nothing.
+void MainWindow::log_queue_changes(QList<PassiveCandidate> const& rows, QStringList const& expired, qint64 now)
+{
+  if (!m_passiveMode) return;
+  QStringList order;
+  QSet<QString> shown;
+  for (PassiveCandidate const& c : rows) { order << c.call; shown.insert(c.call); }
+  if (shown == m_queueLogged) return;
+  QString const band = m_config.bands()->find(m_freqNominal);
+  bool const bandSwitch = band != m_queueLoggedBand;
+  QStringList changes;
+  if (bandSwitch && !m_queueLoggedBand.isEmpty()) {
+    changes << QString("band %1 -> %2, list replaced").arg(m_queueLoggedBand, band);
+  } else {
+    for (QString const& k : m_queueLogged) {
+      if (shown.contains(k)) continue;
+      QString why;
+      if (expired.contains(k)) why = "not heard for 5 min";
+      else if (m_passiveCandidates.contains(k) && m_passiveCandidates[k].worked_before_band_mode) why = "worked before on this band";
+      else if (!m_passiveCandidates.contains(k)) why = "removed";
+      else why = "hidden";
+      changes << QString("-%1 (%2)").arg(k, why);
+    }
+    for (PassiveCandidate const& c : rows) {
+      if (m_queueLogged.contains(c.call)) continue;
+      QString why = c.manual_pin ? "pinned"
+                  : c.cooldown_until_ms > now ? "on cooldown"
+                  : c.last_heard_ms > 0 ? QString("heard %1s ago").arg((now - c.last_heard_ms) / 1000)
+                  : "new";
+      changes << QString("+%1 (%2)").arg(c.call, why);
+    }
+  }
+  QStringList state;
+  for (PassiveCandidate const& c : rows) {
+    QString tag;
+    if (c.currently_calling) tag = "calling";
+    else if (c.cooldown_until_ms > now) tag = QString("cooldown %1s").arg((c.cooldown_until_ms - now) / 1000);
+    else if (c.busy_with_other) tag = "busy";
+    else if (c.manual_pin) tag = "pinned";
+    state << (tag.isEmpty() ? QString("%1:%2").arg(c.call).arg(c.score)
+                            : QString("%1:%2[%3]").arg(c.call).arg(c.score).arg(tag));
+  }
+  writeToALLTXT(QString("Queue: %1 | now %2: %3").arg(changes.join(", ")).arg(rows.size())
+                .arg(state.isEmpty() ? QString("empty") : state.join(" ")));
+  m_queueLogged = shown;
+  m_queueLoggedBand = band;
+}
+
 void MainWindow::update_candidate_panel()
 {
   if (!ui->candidateTable) return;
@@ -4359,6 +4420,9 @@ void MainWindow::update_candidate_panel()
     PassiveCandidate const& c = it.value();
     if (c.manual_pin) continue;
     if (c.cooldown_until_ms > now) continue;
+    // The station being called stays until the call ends: removing it here
+    // made it flicker, because each decode cycle added it back.
+    if (!hisBase.isEmpty() && it.key() == hisBase) continue;
     if (c.last_heard_ms > 0 && c.last_heard_ms < decay_cutoff) expired << it.key();
   }
   for (QString const& k : expired) m_passiveCandidates.remove(k);
@@ -4386,6 +4450,7 @@ void MainWindow::update_candidate_panel()
     if (!c.manual_pin && c.worked_before_band_mode) continue;
     rows.append(c);
   }
+  log_queue_changes(rows, expired, now);
   // Stable, deterministic sort: any two candidates with equal score must
   // not swap positions each render — otherwise rows visibly flash as
   // their position bounces. Tie-break by call-letters then last-heard.
@@ -4703,6 +4768,19 @@ void MainWindow::process_Auto()
     // Passive mode: the goal decides how many calls this station is worth.
     int passiveBudget = m_config.nAnswerCQCounter();
     if (m_passiveMode && !hisCall.isEmpty()) passiveBudget = passive_retry_budget(hisCall, prio, grid);
+    // Keep the panel's "try n/m" current. The retry branch below is entered
+    // only once the budget is used up, so it never advanced the count.
+    if (m_passiveMode && !hisCall.isEmpty()
+        && (m_status == QsoHistory::RCQ || m_status == QsoHistory::SCALL || m_status == QsoHistory::SREPORT)) {
+      int attempt = qBound(1, count + 1, qMax(1, passiveBudget));
+      if (attempt != m_currentTryCount || passiveBudget != m_currentMaxRetries || hisCall != m_triesLoggedCall) {
+        if (count > 0 && count < passiveBudget)
+          writeToALLTXT(QString("Passive mode: %1 try %2/%3 (no answer yet)").arg(hisCall).arg(attempt).arg(passiveBudget));
+        m_triesLoggedCall = hisCall;
+      }
+      m_currentTryCount = attempt;
+      m_currentMaxRetries = passiveBudget;
+    }
     if(m_config.write_decoded_debug()) {
       QString StrDirection = "";
       if(m_status == QsoHistory::FIN) StrDirection = " auto sequence is finished;";
@@ -5298,6 +5376,12 @@ void MainWindow::readFromStdout()                             //readFromStdout
       int indxncand=t.indexOf("<ncand>")+7; m_ncand=t.mid(indxncand,5).toInt();
       int indxdt=t.indexOf("<avexdt>")+8; QString avexdt = t.mid(indxdt,6).trimmed();
 //  printf("%s(%0.1f) Timing decode stop, %d candidates\n",m_jtdxtime->currentDateTimeUtc2().toString("hh:mm:ss.zzz").toStdString().c_str(),m_jtdxtime->GetOffset(),m_ncand);
+      if (m_decodeMixedBand) {
+        // Forget what this cycle put in the QSO history: those stations were
+        // heard on the band we just left.
+        m_qsoHistory.init();
+        writeToALLTXT("Passive mode: ignoring decodes from the previous band");
+      }
       if (m_autoseq && !m_processAuto_done && !m_manualDecode) { m_processAuto_done = true; process_Auto(); }
       m_okToPost=true;
       m_RxLog=0;
@@ -5464,9 +5548,11 @@ void MainWindow::readFromStdout()                             //readFromStdout
         // Edge case #15: a station that's CQing while on our cooldown list
         // is back on the air and active. Remove them so they're eligible.
         if (isCq && m_passiveCooldown.contains(Radio::base_callsign(deCall))) {
+          // Keep the strike count: a station that did not hear us last time
+          // still gets a longer cooldown if it ignores us again.
           m_passiveCooldown.remove(Radio::base_callsign(deCall));
-          m_passiveCooldownStrikes.remove(Radio::base_callsign(deCall));
-          writeToALLTXT("Cooldown lifted: " + deCall + " is CQing again");
+          writeToALLTXT(QString("Cooldown lifted: %1 is CQing again (strikes kept: %2)")
+                        .arg(deCall).arg(m_passiveCooldownStrikes.value(Radio::base_callsign(deCall), 0)));
         }
       }
       // Cooldown breakthrough: if a station on cooldown is calling us directly,
@@ -5907,6 +5993,10 @@ void MainWindow::guiUpdate()
         }
       }
     }
+
+    // While the rig is away on the ATU tune frequency, hold TX: the dial is
+    // not where the message would be sent.
+    if (m_atuQsyActive && m_bTxTime && !m_tune) m_bTxTime = false;
 
     // FCC Part 97 guard: license privileges always (when a class is set);
     // automatic-control rules (97.221) whenever passive mode is driving TX.
@@ -8375,6 +8465,7 @@ void MainWindow::band_changed (Frequency f)
       // session is enough; repeated tunes only add carriers on the air.
       QString bandKey = m_config.bands ()->find (f);
       QString why;
+      qint64 tuneAt = f;
       if (m_atuTunedBands.contains (bandKey)) {
         why = tr("already tuned on %1 this session").arg(bandKey);
       } else if (m_passiveMode && !m_txLockReason.isEmpty()) {
@@ -8384,13 +8475,42 @@ void MainWindow::band_changed (Frequency f)
         // control (passive mode) it is not a response to anyone, so it is
         // only allowed where 97.221(b) permits full automatic control.
         auto r = FccCompliance::check_transmission (f, 0, m_modeTx, true, m_passiveMode, false, m_licenseClass);
-        if (!r.allowed) why = r.reason;
+        if (!r.allowed && m_passiveMode) {
+          // Tune where 97.221(b) allows an unattended carrier instead: the
+          // match carries over to the FT8 frequency a few tens of kHz away.
+          tuneAt = FccCompliance::auto_control_tune_frequency (f, m_licenseClass);
+          if (!tuneAt) why = r.reason;
+        } else if (!r.allowed) {
+          why = r.reason;
+        }
       }
+      if (why.isEmpty() && tuneAt && tuneAt != f && m_atuQsyActive) why = tr("a tune is already in progress");
       if (why.isEmpty()) {
         m_atuTunedBands.insert (bandKey);
-        if(m_config.write_decoded_debug())
-          writeToALLTXT("ATU: triggering rig tune cycle on band change to " + bandKey);
-        m_config.transceiver_tune_atu ();
+        if (tuneAt && tuneAt != f) {
+          writeToALLTXT(QString("ATU: tuning on %1 MHz (97.221(b) segment), then back to %2 MHz")
+                        .arg(tuneAt / 1e6, 0, 'f', 4).arg(f / 1e6, 0, 'f', 4));
+          m_atuQsyActive = true;
+          Q_EMIT m_config.transceiver_frequency (tuneAt);
+          QTimer::singleShot (1500, this, [this] { m_config.transceiver_tune_atu (); });
+          // A first tune on a band takes about 10 s on the KX2 (measured
+          // 10.4 s); changing frequency mid-tune leaves the carrier keyed.
+          QTimer::singleShot (25000, this, [this, f] {
+            m_atuQsyActive = false;
+            if (!m_transmitting && g_iptt == 0)
+              Q_EMIT m_config.transceiver_ptt (false);  // make sure the tune carrier is off
+            if (m_config.bands ()->find (m_freqNominal) != m_config.bands ()->find (f)) return;  // band changed meanwhile
+            m_freqNominal = f;
+            m_freqTxNominal = f;
+            Q_EMIT m_config.transceiver_frequency (f);
+            setRig ();
+            writeToALLTXT(QString("ATU: back on %1 MHz").arg(f / 1e6, 0, 'f', 4));
+          });
+        } else {
+          if(m_config.write_decoded_debug())
+            writeToALLTXT("ATU: triggering rig tune cycle on band change to " + bandKey);
+          m_config.transceiver_tune_atu ();
+        }
       } else {
         writeToALLTXT("ATU: band-change tune skipped: " + why);
       }

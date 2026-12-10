@@ -64,6 +64,11 @@ namespace FccCompliance
                              bool tune, bool automatic, bool is_cq,
                              LicenseClass license);
 
+  // A dial frequency near dial_hz (same band, within 200 kHz) where an
+  // unattended tune carrier is allowed: the middle of a 97.221(b) segment that
+  // the license covers. 0 if the band has none.
+  qint64 auto_control_tune_frequency (qint64 dial_hz, LicenseClass license);
+
   QString license_name (LicenseClass license);
 }
 

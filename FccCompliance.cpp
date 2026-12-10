@@ -148,6 +148,21 @@ AutoControl automatic_control (qint64 low_hz, qint64 high_hz)
   return AutoControl::RespondingOnly;
 }
 
+qint64 auto_control_tune_frequency (qint64 dial_hz, LicenseClass license)
+{
+  qint64 best = 0;
+  qint64 bestDist = 200000LL + 1;
+  for (auto const& seg : kAutoSegments) {
+    qint64 mid = (seg.low + seg.high) / 2;
+    qint64 dist = qAbs (mid - dial_hz);
+    if (dist >= bestDist) continue;
+    if (!check_transmission (mid, 0, QStringLiteral ("FT8"), true, true, false, license).allowed) continue;
+    best = mid;
+    bestDist = dist;
+  }
+  return best;
+}
+
 Result check_transmission (qint64 dial_hz, int audio_hz, QString const& mode,
                            bool tune, bool automatic, bool is_cq,
                            LicenseClass license)

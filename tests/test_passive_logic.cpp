@@ -108,6 +108,16 @@ namespace
     // Unattended tune on HF is refused.
     CHECK (!tx_ok (14074000, 1500, "FT8", LicenseClass::General, true, false, true));
 
+    // Where an unattended band-change tune can go instead: a 97.221(b) segment.
+    CHECK (auto_control_tune_frequency (14074000, LicenseClass::General) == 14097250);
+    CHECK (auto_control_tune_frequency (7074000, LicenseClass::General) == 7102500);
+    CHECK (auto_control_tune_frequency (3573000, LicenseClass::General) == 3592500);
+    CHECK (auto_control_tune_frequency (18100000, LicenseClass::General) == 18107500);
+    CHECK (auto_control_tune_frequency (28074000, LicenseClass::General) == 28154500);
+    CHECK (auto_control_tune_frequency (5357000, LicenseClass::General) == 0);   // 60 m: none
+    CHECK (auto_control_tune_frequency (7074000, LicenseClass::Technician) == 0); // no 40 m data privileges
+    CHECK (tx_ok (auto_control_tune_frequency (14074000, LicenseClass::General), 0, "FT8", LicenseClass::General, true, false, true));
+
     // Reasons are filled in.
     auto r = check_transmission (14074000, 1500, "FT8", false, true, true, LicenseClass::General);
     CHECK (!r.allowed && r.reason.contains ("97.221"));
