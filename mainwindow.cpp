@@ -4785,6 +4785,32 @@ void MainWindow::process_Auto()
       m_currentTryCount = attempt;
       m_currentMaxRetries = passiveBudget;
     }
+    // Safety net: QsoHistory only advances the retry count when the stored TX
+    // frequency matches ours, so for some stations it stays at 1 and the budget
+    // is never reached (W9ICK got 125 calls in an hour). Count our own calling
+    // cycles separately and give up after a hard cap whatever that count says.
+    if (m_passiveMode && !m_houndMode && !hisCall.isEmpty()
+        && (m_status == QsoHistory::RCQ || m_status == QsoHistory::SCALL || m_status == QsoHistory::SREPORT)) {
+      QString capBase = Radio::base_callsign(hisCall);
+      if (capBase != m_callCapCall) { m_callCapCall = capBase; m_callCapCount = 0; }
+      int cap = qMax(passiveBudget * 2, passiveBudget + 4);
+      if (++m_callCapCount > cap) {
+        writeToALLTXT(QString("Passive mode: %1 no answer after %2 calls (retry count stuck at %3), giving up")
+                      .arg(hisCall).arg(m_callCapCount - 1).arg(count));
+        update_autoseq_status(tr("%1 no answer after %2 calls, cooldown").arg(hisCall).arg(m_callCapCount - 1));
+        passive_apply_cooldown(hisCall, m_config.cooldownIgnored());
+        m_qsoHistory.reset_count(hisCall);
+        clearDX(" cleared, no answer after call cap");
+        hisCall = m_hisCall;
+        grid = m_hisGrid;
+        m_status = QsoHistory::NONE;
+        m_callCapCall.clear();
+        m_callCapCount = 0;
+      }
+    } else if (!hisCall.isEmpty() && m_status >= QsoHistory::RREPORT) {
+      m_callCapCall.clear();
+      m_callCapCount = 0;
+    }
     if(m_config.write_decoded_debug()) {
       QString StrDirection = "";
       if(m_status == QsoHistory::FIN) StrDirection = " auto sequence is finished;";

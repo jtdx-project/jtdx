@@ -668,6 +668,8 @@ private:
   QSet<QString> m_queueLogged;      // candidate queue as last written to ALL.TXT
   QString m_queueLoggedBand;
   QString m_triesLoggedCall;
+  QString m_callCapCall;
+  int m_callCapCount = 0;
   bool m_atuQsyActive {false};     // rig is briefly on the ATU tune frequency
   bool m_decodeMixedBand {false};  // current decode cycle started before the last band change
   qint64 m_lastAutoBandCheckMs = 0;
